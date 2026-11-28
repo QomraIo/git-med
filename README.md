@@ -40,6 +40,9 @@ sudo install -m 755 git-med /usr/local/bin/
 
 # Or install for the current user without sudo:
 mkdir -p ~/.local/bin && cp git-med ~/.local/bin/
+
+# 4. Refresh shell command cache
+hash -r
 ```
 
 #### macOS (Apple Silicon ARM64)
@@ -55,6 +58,9 @@ sudo install -m 755 git-med /usr/local/bin/
 
 # 4. If macOS Gatekeeper displays an untrusted developer warning:
 xattr -d com.apple.quarantine /usr/local/bin/git-med
+
+# 5. Refresh shell command cache
+hash -r
 ```
 
 #### Verify Installation

@@ -23,6 +23,9 @@ tar -xzf git-med-linux-x86_64.tar.gz
 
 # Install to /usr/local/bin
 sudo install -m 755 git-med /usr/local/bin/
+
+# Refresh shell command cache
+hash -r
 ```
 
 #### macOS (Apple Silicon ARM64)
@@ -38,6 +41,9 @@ sudo install -m 755 git-med /usr/local/bin/
 
 # Clear macOS quarantine flag if prompted
 xattr -d com.apple.quarantine /usr/local/bin/git-med
+
+# Refresh shell command cache
+hash -r
 ```
 
 ---
