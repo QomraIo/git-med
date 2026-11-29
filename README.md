@@ -65,7 +65,7 @@ hash -r
 
 #### Verify Installation
 ```bash
-git-med whoami
+git-med version
 ```
 
 ---
@@ -94,11 +94,13 @@ cargo install --path .
 Before pushing or cloning, start the companion [`git-med-forge`](https://github.com/QomraIo/git-med-forge) server on port `8080`:
 
 ```bash
-# Option A: Docker (in-memory DB + standalone auth for local testing)
+# Option A: Docker (in-memory DB + standalone auth + local-disk LFS for local testing)
 docker run -d -p 8080:8080 \
   -e GIT_MED_FORGE_PORT=8080 \
   -e GIT_MED_FORGE_MEMORY_DB=true \
   -e GIT_MED_FORGE_AUTH0_ENABLED=false \
+  -e GIT_MED_FORGE_LOCAL_STORAGE=true \
+  -v git-med-forge-repos:/data/repositories \
   --name git-med-forge \
   ghcr.io/qomraio/git-med-forge:latest
 
@@ -106,11 +108,14 @@ docker run -d -p 8080:8080 \
 git clone https://github.com/QomraIo/git-med-forge.git
 cd git-med-forge
 cargo build --release
-./target/release/git-med-forge --port 8080 --use-memory-db true --auth0-enabled false
+./target/release/git-med-forge --port 8080 --use-memory-db true --auth0-enabled false --local_storage
 
 # Verify server is up
 curl http://localhost:8080/health
 # git-med-forge ok
+
+# Seed a local test user (`alice`) when starting with an empty in-memory DB
+curl -s http://localhost:8080/user -H "Authorization: Bearer test-token-alice"
 ```
 
 ---

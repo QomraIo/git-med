@@ -23,6 +23,7 @@ Comprehensive reference and guide to all commands available in the `git-med` CLI
 | **Authentication & Identity** | [logout](file:///root/git-med/docs/commands/logout.md) | `git-med logout --server <url>` | Remove stored credentials for server origin |
 | **Authentication & Identity** | [whoami](file:///root/git-med/docs/commands/whoami.md) | `git-med whoami --server <url>` | Report currently authenticated identity |
 | **Test Utilities** | [generate](file:///root/git-med/docs/commands/generate.md) | `git-med generate <type> <output_dir> [...]` | Generate synthetic medical datasets for testing |
+| **Diagnostics** | [version](file:///root/git-med/docs/commands/version.md) | `git-med version` (`--version`, `-V`, `-v`) | Display installed `git-med` CLI version |
 
 ---
 
@@ -43,6 +44,7 @@ Comprehensive reference and guide to all commands available in the `git-med` CLI
 13. [logout](file:///root/git-med/docs/commands/logout.md) - Server session termination
 14. [whoami](file:///root/git-med/docs/commands/whoami.md) - Active identity verification
 15. [generate](file:///root/git-med/docs/commands/generate.md) - Synthetic medical dataset generator
+16. [version](file:///root/git-med/docs/commands/version.md) - Installed CLI version reporting
 
 ---
 

@@ -19,6 +19,10 @@ use core::view::view;
 use std::env;
 use tester::generate::generate;
 
+fn version_string() -> String {
+    format!("git-med {}", env!("CARGO_PKG_VERSION"))
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -45,6 +49,19 @@ fn main() {
         "logout" => logout(&args),
         "whoami" => whoami(&args),
         "generate" => generate(&args),
+        "version" | "--version" | "-V" | "-v" => println!("{}", version_string()),
         _ => println!("Unknown command: {}", command),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_string_matches_cargo_pkg_version() {
+        let expected = format!("git-med {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(version_string(), expected);
+        assert!(version_string().starts_with("git-med "));
     }
 }

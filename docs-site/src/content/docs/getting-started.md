@@ -73,12 +73,13 @@ Remote commands (`login`, `remote create`, `push`, `pull`, `clone`) talk to a ru
 ```bash
 docker pull ghcr.io/qomraio/git-med-forge:latest
 
-# In-memory database + standalone auth fallback on port 8080
+# In-memory database + standalone auth + local-disk LFS storage on port 8080
 docker run -d -p 8080:8080 \
   -e GIT_MED_FORGE_PORT=8080 \
   -e GIT_MED_FORGE_MEMORY_DB=true \
   -e GIT_MED_FORGE_AUTH0_ENABLED=false \
-  -v $(pwd)/forge-repos:/data/repositories \
+  -e GIT_MED_FORGE_LOCAL_STORAGE=true \
+  -v git-med-forge-repos:/data/repositories \
   -e GIT_MED_FORGE_DATA_DIR=/data/repositories \
   --name git-med-forge \
   ghcr.io/qomraio/git-med-forge:latest
@@ -92,20 +93,25 @@ git clone https://github.com/QomraIo/git-med-forge.git
 cd git-med-forge
 cargo build --release
 
-# Local development (in-memory DB, standalone auth, local disk repos on port 8080)
+# Local development (in-memory DB, standalone auth, local-disk LFS on port 8080)
 ./target/release/git-med-forge \
   --port 8080 \
   --use-memory-db true \
   --auth0-enabled false \
+  --local_storage \
   --data-dir ./data/repositories
 ```
 
 For production/persistent storage, configure `.env` with `GIT_MED_FORGE_PORT=8080`, `DSQL_CLUSTER_ENDPOINT`, `S3_BUCKET_NAME`, `AWS_REGION`, `AUTH0_DOMAIN`, and `AUTH0_CLIENT_ID`, then start `./target/release/git-med-forge`.
 
-### Verify Server Health
+### Verify Server Health & Seed a Local Test User
 ```bash
 curl http://localhost:8080/health
 # git-med-forge ok
+
+# When running with an empty in-memory DB (`GIT_MED_FORGE_MEMORY_DB=true`),
+# seed a local test user (`alice`) before running `git-med login`:
+curl -s http://localhost:8080/user -H "Authorization: Bearer test-token-alice"
 ```
 
 ---

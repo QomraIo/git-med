@@ -31,3 +31,4 @@ Welcome to the documentation for `git-med`, a specialized distributed version co
 | [`logout`](file:///root/git-med/docs/commands/logout.md) | `git-med logout --server <url>` | Remove cached server credentials |
 | [`whoami`](file:///root/git-med/docs/commands/whoami.md) | `git-med whoami --server <url>` | Display current authenticated user |
 | [`generate`](file:///root/git-med/docs/commands/generate.md) | `git-med generate <type> <output_dir>` | Generate synthetic test data |
+| [`version`](file:///root/git-med/docs/commands/version.md) | `git-med version` | Display the installed CLI version |
