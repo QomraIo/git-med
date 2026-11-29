@@ -168,6 +168,13 @@ git-med remote add origin http://localhost:8080/alice/my_dataset.git
 git-med push origin main
 ```
 
+### 6. Clone a Dataset from the Server
+Download the repository metadata tree and hydrate all referenced LFS medical imaging files into a fresh directory:
+```bash
+cd ..
+git-med clone http://localhost:8080/alice/my_dataset.git my_dataset_copy
+```
+
 ---
 
 ## Running Unit and Integration Tests

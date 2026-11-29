@@ -21,6 +21,7 @@ export default defineConfig({
           label: 'Getting Started',
           items: [
             { label: 'Overview & Quickstart', slug: 'getting-started' },
+            { label: 'Tutorial: Auth0 + AWS S3', slug: 'auth0-s3-tutorial' },
             { label: 'Authentication & RBAC', slug: 'authentication' },
           ],
         },

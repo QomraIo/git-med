@@ -7,6 +7,7 @@ Welcome to the documentation for `git-med`, a specialized distributed version co
 ## Quick Navigation
 
 * **[CLI Commands Reference](file:///root/git-med/docs/commands.md)**: Index and quick references for all 15 CLI commands.
+* **[Tutorial: Auth0 + AWS S3](file:///root/git-med/docs/auth0-s3-tutorial.md)**: End-to-end setup guide for running `git-med-forge` with Auth0 OIDC authentication and Amazon S3 storage.
 * **[Authentication Guide](file:///root/git-med/docs/authentication.md)**: Detailed documentation on authentication mechanisms, token storage, Auth0 SSO, and access control.
 * **[DICOM Tag Rules](file:///root/git-med/docs/dcm_tags_rules.md)**: Standard DICOM tags organized by their Information Entity (IE) level.
 
