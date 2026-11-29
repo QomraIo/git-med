@@ -6,6 +6,8 @@
 ## What
 Generates synthetic biomedical imaging datasets (BraTS NIfTI files, DICOM series with standard metadata tags, or SMART JSON hierarchies) for testing, development, and validation.
 
+When generating a single view (`brats`, `dicom`, or `smart`) inside a `git-med` repository whose active `.git-med/VIEW` differs from the requested format, `git-med generate` automatically switches the repository view (rematerializing any existing tracked files) before generating new data. Running `git-med generate all` leaves `.git-med/VIEW` unchanged.
+
 ## Git similarity
 | Aspect | git-med | Git | Key Differences |
 | --- | --- | --- | --- |
