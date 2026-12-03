@@ -164,11 +164,13 @@ impl GitHttpClient {
     }
 
     /// Internal helper to negotiate and download a packfile, unpack loose objects into
-    /// `<repo_root>/.git-med/objects/`, and update remote tracking references.
+    /// `<repo_root>/.git-med/objects/`, and optionally update remote tracking references
+    /// under `.git-med/refs/remotes/<remote_name>/*`.
     async fn fetch_packfile_and_unpack_internal(
         &self,
         repo_url: &str,
         repo_root: &Path,
+        remote_name: Option<&str>,
         advertisement: &RefAdvertisement,
         wants: &[crate::files::hash::Hash],
     ) -> Result<usize, RemoteError> {
@@ -218,17 +220,19 @@ impl GitHttpClient {
         // Unpack all base objects directly into loose objects in .git-med/objects/
         let objects_unpacked = packfile::unpack_packfile_into(&pack_bytes, repo_root)?;
 
-        // Write remote tracking branches: .git-med/refs/remotes/origin/*
-        let remotes_origin_dir = repo_root.join(".git-med/refs/remotes/origin");
-        std::fs::create_dir_all(&remotes_origin_dir)?;
+        // Write remote tracking branches: .git-med/refs/remotes/<remote_name>/*
+        if let Some(remote) = remote_name {
+            let remotes_dir = repo_root.join(".git-med/refs/remotes").join(remote);
+            std::fs::create_dir_all(&remotes_dir)?;
 
-        for r in &advertisement.refs {
-            if let Some(branch_rel) = r.name.strip_prefix("refs/heads/") {
-                let remote_branch_path = remotes_origin_dir.join(branch_rel);
-                if let Some(parent) = remote_branch_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+            for r in &advertisement.refs {
+                if let Some(branch_rel) = r.name.strip_prefix("refs/heads/") {
+                    let remote_branch_path = remotes_dir.join(branch_rel);
+                    if let Some(parent) = remote_branch_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&remote_branch_path, format!("{}\n", r.hash.to_hex()))?;
                 }
-                std::fs::write(&remote_branch_path, format!("{}\n", r.hash.to_hex()))?;
             }
         }
 
@@ -241,6 +245,7 @@ impl GitHttpClient {
         &self,
         repo_url: &str,
         repo_root: &Path,
+        remote_name: &str,
         advertisement: &RefAdvertisement,
     ) -> Result<FetchResult, RemoteError> {
         // 1. Determine wanted object hashes from advertised references
@@ -285,7 +290,13 @@ impl GitHttpClient {
         }
 
         let objects_unpacked = self
-            .fetch_packfile_and_unpack_internal(repo_url, repo_root, advertisement, &wants)
+            .fetch_packfile_and_unpack_internal(
+                repo_url,
+                repo_root,
+                Some(remote_name),
+                advertisement,
+                &wants,
+            )
             .await?;
 
         // 6. Materialize branch references on disk
@@ -377,7 +388,18 @@ impl GitHttpClient {
         }
 
         let advertisement = self.discover_refs(repo_url).await?;
-        let result = self.fetch_and_unpack(repo_url, target_dir, &advertisement).await?;
+
+        // Preserve remote repository VIEW if advertised (validating against supported views)
+        if let Some(ref advertised_view) = advertisement.capabilities.view {
+            let normalized = advertised_view.trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "smart" | "dicom" | "brats") {
+                std::fs::write(&view_file, format!("{}\n", advertised_view.trim()))?;
+            }
+        }
+
+        let result = self
+            .fetch_and_unpack(repo_url, target_dir, "origin", &advertisement)
+            .await?;
 
         // Materialize files onto disk using the active view
         if let Some(ref head_hash) = result.head_hash {
@@ -410,6 +432,7 @@ impl GitHttpClient {
         &self,
         repo_url: &str,
         repo_root: &Path,
+        remote_name: &str,
         branch_name: &str,
     ) -> Result<PullResult, RemoteError> {
         let clean_branch = branch_name.trim();
@@ -443,7 +466,10 @@ impl GitHttpClient {
 
         // 4. If already at the remote commit, nothing to pull
         if local_commit_opt == Some(remote_hash) {
-            let remote_tracking_path = repo_root.join(".git-med/refs/remotes/origin").join(short_branch);
+            let remote_tracking_path = repo_root
+                .join(".git-med/refs/remotes")
+                .join(remote_name)
+                .join(short_branch);
             if let Some(parent) = remote_tracking_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -470,7 +496,13 @@ impl GitHttpClient {
         }
 
         let objects_unpacked = self
-            .fetch_packfile_and_unpack_internal(repo_url, repo_root, &advertisement, &wants)
+            .fetch_packfile_and_unpack_internal(
+                repo_url,
+                repo_root,
+                Some(remote_name),
+                &advertisement,
+                &wants,
+            )
             .await?;
 
         // 6. Validate fast-forward: if local commit exists, ensure it is an ancestor of remote commit
@@ -572,8 +604,14 @@ impl GitHttpClient {
                 wants.push(remote_hash);
             }
 
-            self.fetch_packfile_and_unpack_internal(repo_url, repo_root, &advertisement, &wants)
-                .await?;
+            self.fetch_packfile_and_unpack_internal(
+                repo_url,
+                repo_root,
+                None,
+                &advertisement,
+                &wants,
+            )
+            .await?;
         }
 
         // 4. Download any missing LFS objects for the fetched commit's tree
@@ -633,11 +671,12 @@ impl GitHttpClient {
     /// 4. Generates a Git Packfile v2 containing the missing objects (or omits it if up to date).
     /// 5. Posts the push request (`<old_id> <new_id> <ref>\0report-status...`) to `$REPO_URL/git-receive-pack`.
     /// 6. Parses the `report-status` response; returns an error if any ref update failed (e.g. non-fast-forward).
-    /// 7. Upon success, updates the local remote-tracking reference at `.git-med/refs/remotes/origin/<branch>`.
+    /// 7. Upon success, updates the local remote-tracking reference at `.git-med/refs/remotes/<remote_name>/<branch>`.
     pub async fn push_branch(
         &self,
         repo_url: &str,
         repo_root: &Path,
+        remote_name: &str,
         branch_name: &str,
     ) -> Result<PushResult, RemoteError> {
         let clean_branch = branch_name.trim();
@@ -724,8 +763,8 @@ impl GitHttpClient {
             )));
         }
 
-        // 8. Update local remote-tracking branch under .git-med/refs/remotes/origin/<branch>
-        let remote_tracking_dir = repo_root.join(".git-med/refs/remotes/origin");
+        // 8. Update local remote-tracking branch under .git-med/refs/remotes/<remote_name>/<branch>
+        let remote_tracking_dir = repo_root.join(".git-med/refs/remotes").join(remote_name);
         std::fs::create_dir_all(&remote_tracking_dir)?;
         let remote_tracking_path = remote_tracking_dir.join(short_branch);
         if let Some(parent) = remote_tracking_path.parent() {
@@ -1309,13 +1348,26 @@ mod tests {
         crate::remote::packfile::unpack_packfile_into(&pack1, &dest.path).unwrap();
         fs::write(dest.path.join(".git-med/refs/heads/main"), format!("{}\n", commit1.to_hex())).unwrap();
 
-        // 2. Test already up to date
+        // 2. Test already up to date (using secondary remote `upstream` to verify non-origin tracking ref)
         let (server_url1, _shutdown1) =
             start_mock_git_server(commit1, pack1, Some(src.path.join(".git-med/lfs/objects"))).await;
         let client = GitHttpClient::new();
-        let pull_res1 = client.pull_branch(&server_url1, &dest.path, "main").await.expect("pull 1");
+        let pull_res1 = client
+            .pull_branch(&server_url1, &dest.path, "upstream", "main")
+            .await
+            .expect("pull 1");
         assert!(pull_res1.already_up_to_date);
         assert_eq!(pull_res1.new_hash, commit1);
+        assert_eq!(
+            fs::read_to_string(dest.path.join(".git-med/refs/remotes/upstream/main"))
+                .unwrap()
+                .trim(),
+            commit1.to_hex()
+        );
+        assert!(
+            !dest.path.join(".git-med/refs/remotes/origin/main").exists(),
+            "pull from upstream must not write refs/remotes/origin/main"
+        );
 
         // 3. Create commit 2 on src
         let dummy_seg = src.path.join("data/clinic/subject_001/study_001/series_001/instance_002.dcm");
@@ -1327,13 +1379,26 @@ mod tests {
         let obj_slices2: Vec<(ObjectType, &[u8])> = objects2.iter().map(|(_, t, b)| (*t, b.as_slice())).collect();
         let pack2 = create_packfile_bytes(&obj_slices2).unwrap();
 
-        // 4. Test fast-forward pull
+        // 4. Test fast-forward pull from `upstream`
         let (server_url2, _shutdown2) =
             start_mock_git_server(commit2, pack2, Some(src.path.join(".git-med/lfs/objects"))).await;
-        let pull_res2 = client.pull_branch(&server_url2, &dest.path, "main").await.expect("pull 2");
+        let pull_res2 = client
+            .pull_branch(&server_url2, &dest.path, "upstream", "main")
+            .await
+            .expect("pull 2");
         assert!(!pull_res2.already_up_to_date);
         assert_eq!(pull_res2.old_hash, Some(commit1));
         assert_eq!(pull_res2.new_hash, commit2);
+        assert_eq!(
+            fs::read_to_string(dest.path.join(".git-med/refs/remotes/upstream/main"))
+                .unwrap()
+                .trim(),
+            commit2.to_hex()
+        );
+        assert!(
+            !dest.path.join(".git-med/refs/remotes/origin/main").exists(),
+            "fast-forward pull from upstream must not write refs/remotes/origin/main"
+        );
 
         // Verify ref and HEAD updated
         let main_ref = fs::read_to_string(dest.path.join(".git-med/refs/heads/main")).unwrap();
@@ -1387,7 +1452,10 @@ mod tests {
         let (server_url, _shutdown) = start_mock_git_server(c_remote, pack_remote, None).await;
 
         let client = GitHttpClient::new();
-        let err = client.pull_branch(&server_url, &dest.path, "main").await.unwrap_err();
+        let err = client
+            .pull_branch(&server_url, &dest.path, "origin", "main")
+            .await
+            .unwrap_err();
         let err_msg = err.to_string();
         assert!(
             err_msg.contains("non-fast-forward"),
@@ -1489,15 +1557,22 @@ mod tests {
         });
 
         let client = GitHttpClient::new();
-        let push_res = client.push_branch(&server_url, &repo.path, "main").await.expect("push_branch");
+        let push_res = client
+            .push_branch(&server_url, &repo.path, "upstream", "main")
+            .await
+            .expect("push_branch");
         assert_eq!(push_res.branch, "main");
         assert_eq!(push_res.new_hash, commit_hash);
 
-        // Verify remote-tracking reference was written
-        let tracking_ref_path = repo.path.join(".git-med/refs/remotes/origin/main");
+        // Verify remote-tracking reference was written under `upstream` (not `origin`)
+        let tracking_ref_path = repo.path.join(".git-med/refs/remotes/upstream/main");
         assert!(tracking_ref_path.is_file());
         let tracking_ref = fs::read_to_string(&tracking_ref_path).unwrap();
         assert_eq!(tracking_ref.trim(), commit_hash.to_hex());
+        assert!(
+            !repo.path.join(".git-med/refs/remotes/origin/main").exists(),
+            "push to upstream must not write refs/remotes/origin/main"
+        );
     }
 
     #[tokio::test]
@@ -1604,7 +1679,10 @@ mod tests {
         });
 
         let client = GitHttpClient::new();
-        let push_res = client.push_branch(&server_url, &repo.path, "main").await.expect("push_branch");
+        let push_res = client
+            .push_branch(&server_url, &repo.path, "origin", "main")
+            .await
+            .expect("push_branch");
         assert_eq!(push_res.branch, "main");
         assert_eq!(push_res.new_hash, commit_hash);
 
@@ -1829,5 +1907,63 @@ mod tests {
 
         let msg = err.to_string();
         assert!(msg.contains("git-med login --server"), "unexpected error: {}", msg);
+    }
+
+    #[tokio::test]
+    async fn test_clone_repo_preserves_advertised_remote_view() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_url = format!("http://127.0.0.1:{}", port);
+        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut socket, _)) = accept_res else { break; };
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            let n = match socket.read(&mut buf).await {
+                                Ok(n) if n > 0 => n,
+                                _ => return,
+                            };
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            if req.contains("GET /info/refs?service=git-upload-pack") {
+                                let mut adv = Vec::new();
+                                adv.extend_from_slice(&encode_str("version 2\n").unwrap());
+                                adv.extend_from_slice(&encode_str("ls-refs\n").unwrap());
+                                adv.extend_from_slice(&encode_str("fetch=thin-pack\n").unwrap());
+                                adv.extend_from_slice(&encode_str("git-med-view=dicom\n").unwrap());
+                                adv.extend_from_slice(pkt_line::encode_flush());
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    adv.len()
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                                let _ = socket.write_all(&adv).await;
+                            } else if req.contains("POST /git-upload-pack") && req.contains("command=ls-refs") {
+                                let ls_body = pkt_line::encode_flush().to_vec();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    ls_body.len()
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                                let _ = socket.write_all(&ls_body).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let target = TempDirRepo::new("clone_view_dicom");
+        let client = GitHttpClient::new();
+        client
+            .clone_repo(&server_url, &target.path)
+            .await
+            .expect("clone empty dicom repo");
+        let cloned_view = fs::read_to_string(target.path.join(".git-med/VIEW")).unwrap();
+        assert_eq!(cloned_view.trim().to_ascii_lowercase(), "dicom");
     }
 }

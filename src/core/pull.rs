@@ -31,7 +31,7 @@ pub fn pull_in(
     }
 
     let client = GitHttpClient::new();
-    crate::core::block_on(client.pull_branch(&remote_entry.url, repo_root, &branch))
+    crate::core::block_on(client.pull_branch(&remote_entry.url, repo_root, remote_name, &branch))
         .map_err(|e| format!("pull failed: {}", e))
 }
 

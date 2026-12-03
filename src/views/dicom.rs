@@ -253,11 +253,14 @@ impl View for Dicom {
         let study_node = series_node.borrow().parent().ok_or(())?;
         let subject_node = study_node.borrow().parent().ok_or(())?;
 
-        // 3. Update draft files in .git-med/draft_object/
-        let draft_dir = self.repo_root.join(".git-med").join("draft_object");
-        save_or_merge_draft(&draft_dir, series_id, &meta.series).map_err(|_| ())?;
-        save_or_merge_draft(&draft_dir, study_id, &meta.study).map_err(|_| ())?;
-        save_or_merge_draft(&draft_dir, subject_id, &meta.patient).map_err(|_| ())?;
+        // 3. Update draft files in .git-med/draft_object/<task>/<source>/<subject>/...
+        let draft_root = self.repo_root.join(".git-med").join("draft_object");
+        let subject_draft_dir = draft_root.join(task_id).join(source_id).join(subject_id);
+        let study_draft_dir = subject_draft_dir.join(study_id);
+        let series_draft_dir = study_draft_dir.join(series_id);
+        save_or_merge_draft(&series_draft_dir, series_id, &meta.series).map_err(|_| ())?;
+        save_or_merge_draft(&study_draft_dir, study_id, &meta.study).map_err(|_| ())?;
+        save_or_merge_draft(&subject_draft_dir, subject_id, &meta.patient).map_err(|_| ())?;
 
         // 4. Update ancestor node metadata timestamps and invalidate hashes
         let file_meta = get_file_metadata(&disk_path);
@@ -476,9 +479,9 @@ impl View for Dicom {
     fn post_add(&self, root: &NodeRef) -> Result<(), String> {
         let draft_dir = self.repo_root.join(".git-med").join("draft_object");
 
-        let process_ancestor = |node: &NodeRef| -> Result<(), String> {
+        let process_ancestor = |node: &NodeRef, ancestor_draft_dir: &Path| -> Result<(), String> {
             let id = node.borrow().id.clone();
-            let draft_file = draft_dir.join(format!("{}.json", id));
+            let draft_file = ancestor_draft_dir.join(format!("{}.json", id));
 
             if draft_file.exists() {
                 let content = fs::read(&draft_file)
@@ -531,15 +534,19 @@ impl View for Dicom {
             for (source_id, source_node) in sources {
                 let subjects = get_children_map(&source_node);
                 for (subject_id, subject_node) in subjects {
-                    process_ancestor(&subject_node)?;
+                    let subject_draft_dir =
+                        draft_dir.join(&task_id).join(&source_id).join(&subject_id);
+                    process_ancestor(&subject_node, &subject_draft_dir)?;
 
                     let studies = get_children_map(&subject_node);
                     for (study_id, study_node) in studies {
-                        process_ancestor(&study_node)?;
+                        let study_draft_dir = subject_draft_dir.join(&study_id);
+                        process_ancestor(&study_node, &study_draft_dir)?;
 
                         let series_list = get_children_map(&study_node);
                         for (series_id, series_node) in series_list {
-                            process_ancestor(&series_node)?;
+                            let series_draft_dir = study_draft_dir.join(&series_id);
+                            process_ancestor(&series_node, &series_draft_dir)?;
 
                             let instances = get_children_map(&series_node);
                             for (instance_id, instance_node) in instances {
@@ -938,5 +945,51 @@ mod tests {
             assert_eq!(attrs.task.as_deref(), Some(exp_task));
             assert_eq!(attrs.instance.as_deref(), Some(exp_inst));
         }
+    }
+
+    #[test]
+    fn test_dicom_draft_meta_isolated_across_subjects() {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let repo_dir = PathBuf::from(format!("_tmp_dicom_iso_{}_{}", std::process::id(), id));
+        let _guard = TempDirGuard(repo_dir.clone());
+
+        crate::core::init::init_at(&repo_dir);
+        write(repo_dir.join(".git-med/VIEW"), "dicom\n").unwrap();
+        dicom(&repo_dir, 2, 1, 1, 1);
+
+        let make_dcm = |pid: &str, suid: &str, ser_uid: &str, modality: &str, fill: u8| {
+            let mut patient = BTreeMap::new();
+            patient.insert("PatientID".to_string(), pid.to_string());
+            let mut study = BTreeMap::new();
+            study.insert("StudyInstanceUID".to_string(), suid.to_string());
+            let mut series = BTreeMap::new();
+            series.insert("SeriesInstanceUID".to_string(), ser_uid.to_string());
+            series.insert("Modality".to_string(), modality.to_string());
+            let pixels = vec![fill; 16 * 16 * 2];
+            reconstruct_dicom_bytes(&patient, &study, &series, 16, 16, 16, &pixels, "instance_001")
+                .expect("build synthetic dicom")
+        };
+
+        let s1_path = repo_dir.join("subject_001/study_001/series_001/instance_001.dcm");
+        let s2_path = repo_dir.join("subject_002/study_001/series_001/instance_001.dcm");
+        write(&s1_path, make_dcm("PAT_1", "1.2.3.100", "1.2.3.100.1", "MR", 0x11)).unwrap();
+        write(&s2_path, make_dcm("PAT_2", "1.2.3.200", "1.2.3.200.1", "CT", 0x22)).unwrap();
+
+        add_in(&repo_dir).expect("add_in two subjects");
+        let tree = load_or_init_tree(&repo_dir.join(".git-med/index")).expect("load tree");
+        let dicom_view = Dicom::new(&repo_dir);
+        dicom_view.write(&tree.root).expect("reconstruct dicom workspace");
+
+        let p1 = parse_dicom_header(&s1_path).expect("parse s1");
+        let p2 = parse_dicom_header(&s2_path).expect("parse s2");
+        assert_eq!(p1.patient.get("PatientID").map(String::as_str), Some("PAT_1"));
+        assert_eq!(p2.patient.get("PatientID").map(String::as_str), Some("PAT_2"));
+        assert_eq!(p1.study.get("StudyInstanceUID").map(String::as_str), Some("1.2.3.100"));
+        assert_eq!(p2.study.get("StudyInstanceUID").map(String::as_str), Some("1.2.3.200"));
+        assert_eq!(p1.series.get("SeriesInstanceUID").map(String::as_str), Some("1.2.3.100.1"));
+        assert_eq!(p2.series.get("SeriesInstanceUID").map(String::as_str), Some("1.2.3.200.1"));
+        assert_eq!(p1.series.get("Modality").map(String::as_str), Some("MR"));
+        assert_eq!(p2.series.get("Modality").map(String::as_str), Some("CT"));
     }
 }

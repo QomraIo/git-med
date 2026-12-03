@@ -48,7 +48,7 @@ pub fn push_in(
     }
 
     let client = GitHttpClient::new();
-    crate::core::block_on(client.push_branch(&remote_entry.url, repo_root, &branch))
+    crate::core::block_on(client.push_branch(&remote_entry.url, repo_root, remote_name, &branch))
         .map_err(|e| format!("push failed: {}", e))
 }
 

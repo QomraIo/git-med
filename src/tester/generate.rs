@@ -56,12 +56,12 @@ pub fn ensure_repo_view_before_generate(
     Ok(Some(msg))
 }
 
-pub fn generate(args: &[String]) {
+pub fn generate_in(args: &[String]) -> Result<(), String> {
     if args.len() < 4 {
-        println!(
+        return Err(
             "Usage: git-med generate <brats|dicom|smart|all> <output_dir> [n_subjects] [study_per_subjects] [file_per_study/series]"
+                .to_string(),
         );
-        return;
     }
 
     let target_type = args[2].trim().to_ascii_lowercase();
@@ -73,20 +73,23 @@ pub fn generate(args: &[String]) {
             .unwrap_or(default)
     };
 
-    let switch_view_if_in_repo = |target: &str| {
+    let switch_view_if_in_repo = |target: &str| -> Result<(), String> {
         match ensure_repo_view_before_generate(output_dir, target) {
-            Ok(Some(msg)) => println!("{}", msg),
-            Ok(None) => {}
-            Err(err) => {
-                eprintln!("git-med generate failed to switch view to '{}': {}", target, err);
-                std::process::exit(1);
+            Ok(Some(msg)) => {
+                println!("{}", msg);
+                Ok(())
             }
+            Ok(None) => Ok(()),
+            Err(err) => Err(format!(
+                "git-med generate failed to switch view to '{}': {}",
+                target, err
+            )),
         }
     };
 
     match target_type.as_str() {
         "brats" => {
-            switch_view_if_in_repo("brats");
+            switch_view_if_in_repo("brats")?;
             let n_subjects = parse_arg(4, 1);
             let study_per_subjects = parse_arg(5, 0);
             let file_per_study = parse_arg(6, 5);
@@ -95,9 +98,10 @@ pub fn generate(args: &[String]) {
                 "Generated BraTS sample dataset in {:?} (subjects: {}, studies: {}, files: {})",
                 output_dir, n_subjects, study_per_subjects, file_per_study
             );
+            Ok(())
         }
         "dicom" => {
-            switch_view_if_in_repo("dicom");
+            switch_view_if_in_repo("dicom")?;
             let n_subjects = parse_arg(4, 1);
             let study_per_subjects = parse_arg(5, 1);
             let series_per_study = parse_arg(6, 1);
@@ -113,9 +117,10 @@ pub fn generate(args: &[String]) {
                 "Generated DICOM sample dataset in {:?} (subjects: {}, studies: {}, series: {}, files: {})",
                 output_dir, n_subjects, study_per_subjects, series_per_study, file_per_series
             );
+            Ok(())
         }
         "smart" => {
-            switch_view_if_in_repo("smart");
+            switch_view_if_in_repo("smart")?;
             let n_subjects = parse_arg(4, 1);
             let study_per_subjects = parse_arg(5, 1);
             let series_per_study = parse_arg(6, 1);
@@ -138,6 +143,7 @@ pub fn generate(args: &[String]) {
                 "Generated Smart sample dataset in {:?} (tasks: data [clinic, raw], segmentation [consensus, model_v1]; subjects: {}, studies: {}, series: {}, files: {})",
                 output_dir, n_subjects, study_per_subjects, series_per_study, file_per_series
             );
+            Ok(())
         }
         "all" => {
             let n_subjects = parse_arg(4, 1);
@@ -171,11 +177,19 @@ pub fn generate(args: &[String]) {
                 "Generated all sample datasets (brats, dicom, smart) in {:?}",
                 output_dir
             );
+            Ok(())
         }
-        _ => println!(
+        _ => Err(format!(
             "Unknown generate type: {}. Available: brats, dicom, smart, all",
             target_type
-        ),
+        )),
+    }
+}
+
+pub fn generate(args: &[String]) {
+    if let Err(err) = generate_in(args) {
+        eprintln!("{}", err);
+        std::process::exit(1);
     }
 }
 
@@ -294,5 +308,22 @@ mod tests {
         ];
         generate(&all_args);
         assert_eq!(read_view_name(&repo.path.join(".git-med/VIEW")).unwrap(), "smart");
+    }
+
+    #[test]
+    fn test_generate_in_errors_on_unknown_type_and_missing_args() {
+        let tmp = TempDir::new("invalid");
+        let bad_type = vec![
+            "git-med".to_string(),
+            "generate".to_string(),
+            "invalid_modality_xyz".to_string(),
+            tmp.path.to_string_lossy().to_string(),
+        ];
+        let err = generate_in(&bad_type).expect_err("unknown generate type must fail");
+        assert!(err.contains("Unknown generate type: invalid_modality_xyz"));
+
+        let too_few = vec!["git-med".to_string(), "generate".to_string()];
+        let usage_err = generate_in(&too_few).expect_err("missing args must fail");
+        assert!(usage_err.contains("Usage: git-med generate"));
     }
 }

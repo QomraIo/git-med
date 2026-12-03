@@ -39,6 +39,7 @@ pub struct ServerCapabilities {
     pub raw: Vec<String>,
     pub symrefs: HashMap<String, String>,
     pub agent: Option<String>,
+    pub view: Option<String>,
     pub ls_refs: bool,
     pub fetch: bool,
     pub ofs_delta: bool,
@@ -59,6 +60,11 @@ impl ServerCapabilities {
 
             if let Some(agent) = trimmed.strip_prefix("agent=") {
                 caps.agent = Some(agent.to_string());
+            } else if let Some(view) = trimmed.strip_prefix("git-med-view=") {
+                let v = view.trim();
+                if !v.is_empty() {
+                    caps.view = Some(v.to_string());
+                }
             } else if let Some(symref) = trimmed.strip_prefix("symref=") {
                 // Format: symref=<source>:<target>
                 if let Some((src, target)) = symref.split_once(':') {

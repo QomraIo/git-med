@@ -310,6 +310,11 @@ pub fn add_in(repo_root: &Path) -> Result<(), String> {
     tree.reset_visited();
     tree.root.borrow_mut().visited = true;
 
+    let draft_dir = git_med_dir.join("draft_object");
+    if draft_dir.exists() {
+        let _ = fs::remove_dir_all(&draft_dir);
+    }
+
     dfs_in(repo_root, &tree.root, view.as_mut())?;
     tree.prune_unvisited();
 
