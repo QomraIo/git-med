@@ -366,10 +366,26 @@ pub fn resolve_ref(repo_root: &Path, branch_name: &str) -> Result<Hash, String> 
         return Err("branch name cannot be empty".to_string());
     }
 
+    // 1. Local branch under .git-med/refs/heads/<clean>
     if let Ok(Some(hash)) = load_ref_in(repo_root, clean) {
         return Ok(hash);
     }
 
+    // 2. Explicit remote-tracking ref (e.g. `origin/main`, `upstream/feat`, `refs/remotes/origin/main`)
+    let remote_rel = clean.strip_prefix("refs/remotes/").unwrap_or(clean);
+    let explicit_remote_path = repo_root
+        .join(".git-med/refs/remotes")
+        .join(remote_rel);
+    if explicit_remote_path.is_file() {
+        let content = fs::read_to_string(&explicit_remote_path)
+            .map_err(|e| format!("failed to read remote ref: {}", e))?;
+        let trimmed = content.trim();
+        if let Ok(hash) = Hash::from_hex(trimmed) {
+            return Ok(hash);
+        }
+    }
+
+    // 3. Shorthand origin remote-tracking ref (e.g. `main` -> `.git-med/refs/remotes/origin/main`)
     let rel_ref = clean.strip_prefix("refs/heads/").unwrap_or(clean);
     let remote_tracking_path = repo_root
         .join(".git-med/refs/remotes/origin")
@@ -383,6 +399,7 @@ pub fn resolve_ref(repo_root: &Path, branch_name: &str) -> Result<Hash, String> 
         }
     }
 
+    // 4. Direct commit object hash
     if let Ok(hash) = Hash::from_hex(clean) {
         if read_object_bytes_in(repo_root, &hash).is_ok() {
             return Ok(hash);
@@ -457,8 +474,19 @@ pub fn merge_in(
 
         if all_others_anc {
             // Fast-forward directly to candidate_hash!
-            update_branch_head_in(repo_root, candidate_hash)?;
             let target_tree = load_tree_from_commit_in(repo_root, candidate_hash)?;
+            let preferred_remote = name
+                .strip_prefix("refs/remotes/")
+                .unwrap_or(name)
+                .split_once('/')
+                .map(|(r, _)| r);
+            crate::remote::client::ensure_tree_lfs_downloaded_in(
+                repo_root,
+                &target_tree.root,
+                preferred_remote,
+            )?;
+
+            update_branch_head_in(repo_root, candidate_hash)?;
             let index_path = git_med_dir.join("index");
             target_tree
                 .save(&index_path)
@@ -500,6 +528,18 @@ pub fn merge_in(
     }
 
     let final_tree_hash = evolving_tree.hash_in(repo_root)?;
+    let preferred_remote = target_branches.iter().find_map(|(n, _)| {
+        n.strip_prefix("refs/remotes/")
+            .unwrap_or(n)
+            .split_once('/')
+            .map(|(r, _)| r)
+    });
+    crate::remote::client::ensure_tree_lfs_downloaded_in(
+        repo_root,
+        &evolving_tree.root,
+        preferred_remote,
+    )?;
+
     let index_path = git_med_dir.join("index");
     evolving_tree
         .save(&index_path)
@@ -1020,5 +1060,28 @@ mod tests {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "stdout: {}, stderr: {}", stdout, stderr);
         assert!(repo.path.join("data/feature.txt").exists(), "stdout: {}, stderr: {}", stdout, stderr);
+    }
+
+    #[test]
+    fn test_resolve_remote_tracking_refs() {
+        let repo = TempMergeRepo::new("remote_refs");
+        smart(&repo.path, &["data"], 1, 1, 1, 1);
+        add_in(&repo.path).unwrap();
+        let c1 = commit_with_message_in(&repo.path, "Base").unwrap();
+
+        let origin_ref = repo.path.join(".git-med/refs/remotes/origin/main");
+        fs::create_dir_all(origin_ref.parent().unwrap()).unwrap();
+        fs::write(&origin_ref, format!("{}\n", c1.to_hex())).unwrap();
+
+        let upstream_ref = repo.path.join(".git-med/refs/remotes/upstream/feat");
+        fs::create_dir_all(upstream_ref.parent().unwrap()).unwrap();
+        fs::write(&upstream_ref, format!("{}\n", c1.to_hex())).unwrap();
+
+        assert_eq!(resolve_ref(&repo.path, "origin/main").unwrap(), c1);
+        assert_eq!(
+            resolve_ref(&repo.path, "refs/remotes/origin/main").unwrap(),
+            c1
+        );
+        assert_eq!(resolve_ref(&repo.path, "upstream/feat").unwrap(), c1);
     }
 }

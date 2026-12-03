@@ -86,11 +86,7 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], repo_root: &Path) -> Result<usize
             1 => ObjectType::Commit,
             2 => ObjectType::Tree,
             3 => ObjectType::Blob,
-            4 => {
-                return Err(RemoteError::Protocol(
-                    "OBJ_TAG packfile objects are not currently supported".into(),
-                ));
-            }
+            4 => ObjectType::Meta,
             5 => ObjectType::Lfs,
             6 | 7 => {
                 return Err(RemoteError::Protocol(
@@ -154,10 +150,6 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], repo_root: &Path) -> Result<usize
         // 6. Compute object hash and write directly into .git-med/objects/
         let digest = hash_bytes(&decompressed, obj_type);
         make_object_from_bytes_in(&decompressed, digest, obj_type, repo_root)?;
-        if obj_type == ObjectType::Blob {
-            let meta_digest = hash_bytes(&decompressed, ObjectType::Meta);
-            let _ = make_object_from_bytes_in(&decompressed, meta_digest, ObjectType::Meta, repo_root);
-        }
 
         unpacked_count += 1;
     }
@@ -187,7 +179,8 @@ pub fn create_packfile_bytes(objects: &[(ObjectType, &[u8])]) -> Result<Vec<u8>,
         let type_id: u8 = match obj_type {
             ObjectType::Commit => 1,
             ObjectType::Tree => 2,
-            ObjectType::Blob | ObjectType::Meta => 3,
+            ObjectType::Blob => 3,
+            ObjectType::Meta => 4,
             ObjectType::Lfs => 5,
         };
 
@@ -285,5 +278,25 @@ mod tests {
         let (read_type, read_bytes) = crate::files::utils::read_object_bytes_in(&repo.path, &digest).unwrap();
         assert_eq!(read_type, ObjectType::Lfs);
         assert_eq!(read_bytes, lfs_body);
+    }
+
+    #[test]
+    fn test_meta_object_packfile_roundtrip() {
+        let repo = TempRepo::new("meta");
+        let meta_body = b"{\"PatientName\":\"DOE^JANE\"}\n";
+        let obj = (ObjectType::Meta, meta_body.as_slice());
+        let pack = create_packfile_bytes(&[obj]).unwrap();
+        let count = unpack_packfile_into(&pack, &repo.path).unwrap();
+        assert_eq!(count, 1);
+
+        let meta_digest = hash_bytes(meta_body, ObjectType::Meta);
+        let (read_type, read_bytes) =
+            crate::files::utils::read_object_bytes_in(&repo.path, &meta_digest).unwrap();
+        assert_eq!(read_type, ObjectType::Meta);
+        assert_eq!(read_bytes, meta_body);
+
+        // Must NOT create a duplicate Blob object
+        let blob_digest = hash_bytes(meta_body, ObjectType::Blob);
+        assert!(crate::files::utils::read_object_bytes_in(&repo.path, &blob_digest).is_err());
     }
 }

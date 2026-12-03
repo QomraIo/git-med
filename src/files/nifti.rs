@@ -1,8 +1,10 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 
-use crate::files::dicom::extract_dicom_pixel_data;
+use crate::files::dicom::{extract_dicom_pixel_data, extract_dicom_pixel_data_from_bytes};
 
 pub const NIFTI2_HEADER_SIZE: usize = 540;
 pub const NIFTI2_VOX_OFFSET: i64 = 544; // 540 header + 4 extension bytes
@@ -111,6 +113,67 @@ pub fn dicom_to_nifti2(dcm_path: &Path) -> Result<Vec<u8>, String> {
         px.bits_allocated,
         &px.data,
     ))
+}
+
+/// Transform in-memory DICOM Part 10 bytes into an uncompressed NIfTI-2 binary image.
+pub fn dicom_bytes_to_nifti2(dcm_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let px = extract_dicom_pixel_data_from_bytes(dcm_bytes)?;
+    Ok(create_nifti2_from_pixel_data(
+        px.rows,
+        px.cols,
+        px.bits_allocated,
+        &px.data,
+    ))
+}
+
+/// Check whether `bytes` starts with an uncompressed NIfTI-1 (348) or NIfTI-2 (540) header.
+fn is_uncompressed_nifti(bytes: &[u8]) -> bool {
+    if bytes.len() < NIFTI1_HEADER_SIZE {
+        return false;
+    }
+    let le = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let be = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    matches!(le, 348 | 540) || matches!(be, 348 | 540)
+}
+
+/// Ensure raw image bytes are valid NIfTI (compressed with gzip if `gzip == true`).
+///
+/// - Already gzipped NIfTI: returned verbatim when `gzip == true`, or gunzipped when `gzip == false`.
+/// - Uncompressed NIfTI-1/NIfTI-2: gzip-compressed when `gzip == true`, or returned verbatim when `gzip == false`.
+/// - DICOM Part 10: converted to NIfTI-2 (and gzip-compressed when `gzip == true`).
+pub fn ensure_nifti_bytes(raw_bytes: &[u8], gzip: bool) -> Result<Vec<u8>, String> {
+    let is_gzip = raw_bytes.len() >= 2 && raw_bytes[0..2] == [0x1F, 0x8B];
+    if is_gzip {
+        if gzip {
+            return Ok(raw_bytes.to_vec());
+        }
+        let mut decoder = GzDecoder::new(raw_bytes);
+        let mut buf = Vec::new();
+        decoder
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to decompress gzipped NIfTI: {}", e))?;
+        return Ok(buf);
+    }
+
+    let nifti_uncompressed = if is_uncompressed_nifti(raw_bytes) {
+        raw_bytes.to_vec()
+    } else if raw_bytes.len() >= 132 && &raw_bytes[128..132] == b"DICM" {
+        dicom_bytes_to_nifti2(raw_bytes)?
+    } else {
+        return Ok(raw_bytes.to_vec());
+    };
+
+    if gzip {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&nifti_uncompressed)
+            .map_err(|e| format!("failed to gzip NIfTI bytes: {}", e))?;
+        encoder
+            .finish()
+            .map_err(|e| format!("failed to finish gzip NIfTI stream: {}", e))
+    } else {
+        Ok(nifti_uncompressed)
+    }
 }
 
 #[derive(Debug, Clone)]

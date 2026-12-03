@@ -1,8 +1,10 @@
 use crate::core::tree::{Children, NodeRef};
 use crate::files::hash::Hash;
+use crate::files::nifti::ensure_nifti_bytes;
 use crate::views::traits::View;
 use crate::views::types::{ViewAttributes, ViewAttributesIndex};
 use crate::views::utils::{get_name, git_add_file_in};
+use std::collections::HashMap;
 use std::fs::{self, read_to_string};
 use std::path::{Path, PathBuf};
 
@@ -46,9 +48,6 @@ impl View for Brats {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let instance = get_name(&instance_path);
-
-        let series = Some(format!("series_{}", instance_str));
 
         let next_path = ancestors.next();
         let next_str = next_path
@@ -66,7 +65,7 @@ impl View for Brats {
             (subject, study)
         };
 
-        // read the sidecar .view.<filename> (source\ntask) in txt if present
+        // read the sidecar .view.<filename> (source\ntask[\noriginal_instance[\noriginal_series]])
         let disk_path = if path.exists() {
             path.to_path_buf()
         } else {
@@ -85,22 +84,64 @@ impl View for Brats {
             .map(String::from)
             .collect();
 
-        let source = Some(
-            others.first().map(String::as_str).unwrap_or_default().to_string(),
-        );
-        let task = Some(if instance_str.contains("_seg") {
+        let source_str = others
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let task_str = if instance_str.contains("_seg") {
             "segmentation".to_string()
         } else {
-            others.get(1).map(String::as_str).unwrap_or_default().to_string()
-        });
+            others
+                .get(1)
+                .map(String::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        let sidecar_instance = if sidecar_path.is_some() {
+            others
+                .get(2)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let sidecar_series = if sidecar_path.is_some() {
+            others
+                .get(3)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let canonical_instance_str = if let Some(orig) = sidecar_instance {
+            orig
+        } else {
+            let disambig_prefix = format!("{}__{}__", task_str, source_str);
+            instance_str
+                .strip_prefix(&disambig_prefix)
+                .unwrap_or(instance_str)
+                .to_string()
+        };
+
+        let instance = if canonical_instance_str.is_empty() {
+            get_name(&instance_path)
+        } else {
+            Some(canonical_instance_str.clone())
+        };
+        let series = Some(
+            sidecar_series.unwrap_or_else(|| format!("series_{}", canonical_instance_str)),
+        );
 
         ViewAttributesIndex {
             subject,
             study,
             series,
             instance,
-            source,
-            task,
+            source: Some(source_str),
+            task: Some(task_str),
         }
     }
 
@@ -186,18 +227,24 @@ impl View for Brats {
     }
 
     fn write(&self, root: &NodeRef) -> Result<(), String> {
-        crate::views::utils::clean_workspace(&self.repo_root)?;
         let mut instances = Vec::new();
         collect_instances(root, 0, "", "", "", "", "", &mut instances)?;
 
+        // Pass 1: Project all entries and detect path collisions across (task, source, series) buckets
+        let mut projected: Vec<(InstanceEntry, String, PathBuf, String)> =
+            Vec::with_capacity(instances.len());
+        let mut path_counts: HashMap<PathBuf, usize> = HashMap::new();
+        let mut path_ts_counts: HashMap<(PathBuf, String, String), usize> = HashMap::new();
+
         for entry in instances {
-            let nifti_instance = if entry.instance.ends_with(".nii.gz") || entry.instance.ends_with(".nii") {
-                entry.instance.clone()
-            } else if let Some(stripped) = entry.instance.strip_suffix(".dcm") {
-                format!("{}.nii.gz", stripped)
-            } else {
-                format!("{}.nii.gz", entry.instance)
-            };
+            let nifti_instance =
+                if entry.instance.ends_with(".nii.gz") || entry.instance.ends_with(".nii") {
+                    entry.instance.clone()
+                } else if let Some(stripped) = entry.instance.strip_suffix(".dcm") {
+                    format!("{}.nii.gz", stripped)
+                } else {
+                    format!("{}.nii.gz", entry.instance)
+                };
 
             let view_attrs = ViewAttributes {
                 subject: &entry.subject,
@@ -208,17 +255,64 @@ impl View for Brats {
                 task: &entry.task,
             };
 
-            let (rel_instance_path, sidecar_content) = self.view(&view_attrs);
-            let full_instance_path = self.repo_root.join(&rel_instance_path);
+            let (base_rel_path, sidecar_base) = self.view(&view_attrs);
+            *path_counts.entry(base_rel_path.clone()).or_insert(0) += 1;
+            *path_ts_counts
+                .entry((base_rel_path.clone(), entry.task.clone(), entry.source.clone()))
+                .or_insert(0) += 1;
+            projected.push((entry, nifti_instance, base_rel_path, sidecar_base));
+        }
 
+        // Pass 2: Materialize & convert bytes before cleaning workspace
+        let mut materialized: Vec<(PathBuf, String, Vec<u8>, String)> =
+            Vec::with_capacity(projected.len());
+        for (entry, nifti_instance, base_rel_path, sidecar_base) in projected {
+            let raw_bytes =
+                crate::files::lfs::read_file_content_for_write(&self.repo_root, &entry.blob_hash)?;
+            let want_gzip = nifti_instance.ends_with(".nii.gz");
+            let nifti_bytes = ensure_nifti_bytes(&raw_bytes, want_gzip)?;
+
+            let collides = path_counts.get(&base_rel_path).copied().unwrap_or(0) > 1;
+            let (rel_path, disk_filename, sidecar_bytes) = if collides {
+                let ts_collides = path_ts_counts
+                    .get(&(base_rel_path.clone(), entry.task.clone(), entry.source.clone()))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                let disambig = if ts_collides {
+                    format!(
+                        "{}__{}__{}__{}",
+                        entry.task, entry.source, entry.series, nifti_instance
+                    )
+                } else {
+                    format!("{}__{}__{}", entry.task, entry.source, nifti_instance)
+                };
+                let rel = base_rel_path.with_file_name(&disambig);
+                let sc = format!(
+                    "{}\n{}\n{}\n",
+                    sidecar_base.trim(),
+                    entry.instance,
+                    entry.series
+                );
+                (rel, disambig, sc)
+            } else {
+                let sc = format!("{}\n", sidecar_base.trim());
+                (base_rel_path, nifti_instance, sc)
+            };
+
+            materialized.push((rel_path, disk_filename, nifti_bytes, sidecar_bytes));
+        }
+
+        crate::views::utils::clean_workspace(&self.repo_root)?;
+
+        for (rel_path, disk_filename, nifti_bytes, sidecar_bytes) in materialized {
+            let full_instance_path = self.repo_root.join(&rel_path);
             if let Some(parent) = full_instance_path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create dir {}: {}", parent.display(), e))?;
             }
 
-            // 1. Write the instance file from blob
-            let blob_bytes = crate::files::lfs::read_file_content_for_write(&self.repo_root, &entry.blob_hash)?;
-            fs::write(&full_instance_path, blob_bytes).map_err(|e| {
+            fs::write(&full_instance_path, &nifti_bytes).map_err(|e| {
                 format!(
                     "failed to write instance file {}: {}",
                     full_instance_path.display(),
@@ -226,18 +320,11 @@ impl View for Brats {
                 )
             })?;
 
-            // 2. Write the .view.<filename> sidecar with format <source>\n<task>\n
-            let instance_filename = full_instance_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("invalid filename for {}", full_instance_path.display()))?;
-            let sidecar_filename = format!(".view.{}", instance_filename);
             let sidecar_path = full_instance_path
                 .parent()
                 .unwrap_or(Path::new("."))
-                .join(sidecar_filename);
-            let sidecar_bytes = format!("{}\n", sidecar_content.trim());
-            fs::write(&sidecar_path, sidecar_bytes).map_err(|e| {
+                .join(format!(".view.{}", disk_filename));
+            fs::write(&sidecar_path, &sidecar_bytes).map_err(|e| {
                 format!(
                     "failed to write sidecar file {}: {}",
                     sidecar_path.display(),
@@ -697,5 +784,55 @@ mod tests {
         assert_eq!(orig_hash, re_hash);
 
         let _ = remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn test_brats_write_converts_dicom_and_disambiguates_multi_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let repo_dir = PathBuf::from(format!("_tmp_brats_dcm_multi_{}_{}", std::process::id(), id));
+        let _guard = TempDirGuard(repo_dir.clone());
+
+        crate::core::init::init_at(&repo_dir);
+        crate::tester::generate::sample::smart(&repo_dir, &[], 1, 1, 1, 2);
+        add_in(&repo_dir).expect("add smart");
+        let tree = crate::core::tree::load_or_init_tree(&repo_dir.join(".git-med/index")).unwrap();
+
+        let mut brats_view = Brats::new(&repo_dir);
+        brats_view.write(&tree.root).expect("brats write from smart dcm");
+
+        let study_dir = repo_dir.join("subject_001/study_001");
+        let expected = [
+            ("data__clinic__instance_001.nii.gz", "clinic", "data", "instance_001.dcm"),
+            ("data__k-space__instance_001.nii.gz", "k-space", "data", "instance_001.dcm"),
+            (
+                "segmentation__consensus__instance_001_seg.nii.gz",
+                "consensus",
+                "segmentation",
+                "instance_001_seg.nii.gz",
+            ),
+            (
+                "segmentation__model_v1__instance_001_seg.nii.gz",
+                "model_v1",
+                "segmentation",
+                "instance_001_seg.nii.gz",
+            ),
+        ];
+        for (fname, exp_src, exp_task, exp_inst) in expected {
+            let fp = study_dir.join(fname);
+            assert!(fp.is_file(), "expected {}", fname);
+            let raw = fs::read(&fp).unwrap();
+            assert_eq!(&raw[0..2], &[0x1F, 0x8B], "{} must be gzipped", fname);
+            let px = crate::files::nifti::extract_nifti_pixel_data(&raw)
+                .expect("converted .nii.gz must be valid NIfTI");
+            assert!(px.rows > 0 && px.cols > 0);
+
+            let attrs = brats_view.index(&fp);
+            assert_eq!(attrs.source.as_deref(), Some(exp_src));
+            assert_eq!(attrs.task.as_deref(), Some(exp_task));
+            assert_eq!(attrs.instance.as_deref(), Some(exp_inst));
+            assert_eq!(attrs.series.as_deref(), Some("series_001"));
+        }
     }
 }

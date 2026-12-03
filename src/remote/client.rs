@@ -1021,6 +1021,53 @@ fn collect_lfs_hashes_from_tree(
     Ok(lfs_raw_hashes)
 }
 
+/// Lazily download any raw LFS objects referenced in `root` that are missing locally.
+///
+/// Fast path: if all raw LFS binaries exist locally, returns `Ok(())` immediately without
+/// creating a runtime or making network requests.
+/// If raw LFS binaries are missing and a remote is configured (prefers `preferred_remote`,
+/// then `origin`, then the first configured remote), downloads them via `GitHttpClient`.
+pub fn ensure_tree_lfs_downloaded_in(
+    repo_root: &Path,
+    root: &crate::core::tree::NodeRef,
+    preferred_remote: Option<&str>,
+) -> Result<(), String> {
+    let raw_hashes = collect_lfs_hashes_from_tree(repo_root, root)
+        .map_err(|e| format!("failed to scan tree for LFS pointers: {}", e))?;
+    let has_missing = raw_hashes
+        .iter()
+        .any(|h| !crate::files::lfs::has_lfs_raw(repo_root, h));
+    if !has_missing {
+        return Ok(());
+    }
+
+    let mut remote_entry = None;
+    if let Some(pref) = preferred_remote {
+        remote_entry = crate::core::remote::get_remote_in(repo_root, pref)?;
+    }
+    if remote_entry.is_none() {
+        remote_entry = crate::core::remote::get_remote_in(repo_root, "origin")?;
+    }
+    if remote_entry.is_none() {
+        remote_entry = crate::core::remote::list_remotes_in(repo_root)?
+            .into_iter()
+            .next();
+    }
+
+    let Some(remote) = remote_entry else {
+        return Ok(());
+    };
+
+    let client = GitHttpClient::new();
+    crate::core::block_on(client.download_lfs_objects_for_tree(&remote.url, repo_root, root))
+        .map_err(|e| {
+            format!(
+                "failed to download missing LFS objects from '{}': {}",
+                remote.url, e
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

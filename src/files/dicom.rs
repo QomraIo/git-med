@@ -392,11 +392,10 @@ pub fn parse_dicom_header(path: &Path) -> Result<DicomMetadata, String> {
     Ok(metadata)
 }
 
-/// Extract image geometry and pixel data from a DICOM file by streaming up to PixelData (0x7FE0, 0x0010).
-pub fn extract_dicom_pixel_data(path: &Path) -> Result<DicomPixelData, String> {
-    let file = File::open(path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
-    let mut reader = BufReader::new(file);
-
+/// Extract image geometry and pixel data from any seekable DICOM Part 10 byte stream.
+pub fn extract_dicom_pixel_data_from_reader<R: Read + Seek>(
+    mut reader: R,
+) -> Result<DicomPixelData, String> {
     let mut preamble = [0u8; 128];
     reader
         .read_exact(&mut preamble)
@@ -530,6 +529,17 @@ pub fn extract_dicom_pixel_data(path: &Path) -> Result<DicomPixelData, String> {
         bits_allocated,
         data: pixel_data,
     })
+}
+
+/// Extract image geometry and pixel data from a DICOM file by streaming up to PixelData (0x7FE0, 0x0010).
+pub fn extract_dicom_pixel_data(path: &Path) -> Result<DicomPixelData, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    extract_dicom_pixel_data_from_reader(BufReader::new(file))
+}
+
+/// Extract image geometry and pixel data from in-memory DICOM Part 10 bytes.
+pub fn extract_dicom_pixel_data_from_bytes(bytes: &[u8]) -> Result<DicomPixelData, String> {
+    extract_dicom_pixel_data_from_reader(std::io::Cursor::new(bytes))
 }
 
 /// Save or cumulatively merge tags into `<draft_dir>/<id>.json`.

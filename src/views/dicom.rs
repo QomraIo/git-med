@@ -8,7 +8,8 @@ use crate::files::utils::{
 use crate::views::traits::View;
 use crate::views::types::{ViewAttributes, ViewAttributesIndex};
 use crate::views::utils::get_name;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, read_to_string};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -19,15 +20,45 @@ pub fn is_dcm(path: &Path) -> bool {
     s.ends_with(".dcm")
 }
 
+/// Convert a `.dcm` filename to its canonical `.nii` internal tree node name.
+fn canonical_nii_name(name: &str) -> String {
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".dcm") {
+        format!("{}.nii", &name[..name.len() - 4])
+    } else {
+        name.to_string()
+    }
+}
+
+/// Convert an internal instance name (`.nii`, `.nii.gz`, `.dcm`, or bare) to its `.dcm` display name.
+fn dcm_display_name(instance_id: &str) -> String {
+    if instance_id.len() >= 4 && instance_id[instance_id.len() - 4..].eq_ignore_ascii_case(".dcm") {
+        instance_id.to_string()
+    } else if instance_id.len() >= 7
+        && instance_id[instance_id.len() - 7..].eq_ignore_ascii_case(".nii.gz")
+    {
+        format!("{}.dcm", &instance_id[..instance_id.len() - 7])
+    } else if instance_id.len() >= 4
+        && instance_id[instance_id.len() - 4..].eq_ignore_ascii_case(".nii")
+    {
+        format!("{}.dcm", &instance_id[..instance_id.len() - 4])
+    } else {
+        format!("{}.dcm", instance_id)
+    }
+}
+
+type InstanceKey = (String, String, String, String, String, String);
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Dicom {
     repo_root: PathBuf,
+    indexed_paths: RefCell<HashMap<InstanceKey, PathBuf>>,
 }
 
 impl Default for Dicom {
     fn default() -> Self {
         Self {
             repo_root: PathBuf::from("."),
+            indexed_paths: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -36,6 +67,7 @@ impl Dicom {
     pub fn new(repo_root: &Path) -> Self {
         Self {
             repo_root: repo_root.to_path_buf(),
+            indexed_paths: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -54,7 +86,6 @@ impl View for Dicom {
             .and_then(|n| n.to_str())
             .unwrap_or_default();
 
-        let instance = get_name(&instance_path);
         let series = get_name(&ancestors.next());
         let study = get_name(&ancestors.next());
         let subject = get_name(&ancestors.next());
@@ -70,7 +101,7 @@ impl View for Dicom {
             .map(|p| p.join(format!(".view.{}", instance_str)))
             .filter(|p| p.exists());
 
-        let (source, task) = if let Some(ref sc) = sidecar_path {
+        let (source, task, sidecar_original) = if let Some(ref sc) = sidecar_path {
             let lines: Vec<String> = read_to_string(sc)
                 .unwrap_or_default()
                 .lines()
@@ -86,9 +117,29 @@ impl View for Dicom {
                 .cloned()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "data".to_string());
-            (Some(src), Some(tsk))
+            let orig = lines
+                .get(2)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (src, tsk, orig)
         } else {
-            (Some("clinic".to_string()), Some("data".to_string()))
+            ("clinic".to_string(), "data".to_string(), None)
+        };
+
+        let raw_instance = if let Some(orig) = sidecar_original {
+            orig
+        } else {
+            let disambig_prefix = format!("{}__{}__", task, source);
+            instance_str
+                .strip_prefix(&disambig_prefix)
+                .unwrap_or(instance_str)
+                .to_string()
+        };
+
+        let instance = if raw_instance.is_empty() {
+            None
+        } else {
+            Some(canonical_nii_name(&raw_instance))
         };
 
         ViewAttributesIndex {
@@ -96,8 +147,8 @@ impl View for Dicom {
             study,
             series,
             instance,
-            source,
-            task,
+            source: Some(source),
+            task: Some(task),
         }
     }
 
@@ -167,8 +218,8 @@ impl View for Dicom {
         &self,
         path: &Path,
         node: &NodeRef,
-        _task_id: &str,
-        _source_id: &str,
+        task_id: &str,
+        source_id: &str,
         subject_id: &str,
         study_id: &str,
         series_id: &str,
@@ -178,6 +229,21 @@ impl View for Dicom {
         } else {
             self.repo_root.join(path)
         };
+
+        // Remember exact on-disk source path so `post_add` handles both canonical `.nii`
+        // node names and disambiguated `<task>__<source>__<file>.dcm` filenames.
+        let node_id = node.borrow().id.clone();
+        self.indexed_paths.borrow_mut().insert(
+            (
+                task_id.to_string(),
+                source_id.to_string(),
+                subject_id.to_string(),
+                study_id.to_string(),
+                series_id.to_string(),
+                node_id,
+            ),
+            disk_path.clone(),
+        );
 
         // 1. Parse header using streaming parser
         let meta = parse_dicom_header(&disk_path).map_err(|_| ())?;
@@ -238,7 +304,6 @@ impl View for Dicom {
     }
 
     fn write(&self, root: &NodeRef) -> Result<(), String> {
-        crate::views::utils::clean_workspace(&self.repo_root)?;
         let get_children_map = |node: &NodeRef| -> Vec<(String, NodeRef)> {
             match &node.borrow().children {
                 Children::Attributes(map) | Children::Files(map) => {
@@ -272,66 +337,43 @@ impl View for Dicom {
             BTreeMap::new()
         };
 
-        let tasks = get_children_map(root);
-        for (task_id, task_node) in tasks {
-            let sources = get_children_map(&task_node);
-            for (source_id, source_node) in sources {
-                let subjects = get_children_map(&source_node);
-                for (subject_id, subject_node) in subjects {
-                    let patient_tags = load_meta_tags(&subject_node, &format!("{}.json", subject_id));
+        struct PendingDicomWrite {
+            task_id: String,
+            source_id: String,
+            instance_id: String,
+            dcm_filename: String,
+            base_rel_path: PathBuf,
+            sidecar_base: String,
+            blob_hash: crate::files::hash::Hash,
+            patient_tags: BTreeMap<String, String>,
+            study_tags: BTreeMap<String, String>,
+            series_tags: BTreeMap<String, String>,
+        }
 
-                    let studies = get_children_map(&subject_node);
-                    for (study_id, study_node) in studies {
-                        let study_tags = load_meta_tags(&study_node, &format!("{}.json", study_id));
+        // Pass 1: Collect all entries and detect path collisions across (task, source) buckets
+        let mut pending: Vec<PendingDicomWrite> = Vec::new();
+        let mut path_counts: HashMap<PathBuf, usize> = HashMap::new();
 
-                        let series_list = get_children_map(&study_node);
-                        for (series_id, series_node) in series_list {
-                            let series_tags = load_meta_tags(&series_node, &format!("{}.json", series_id));
+        for (task_id, task_node) in get_children_map(root) {
+            for (source_id, source_node) in get_children_map(&task_node) {
+                for (subject_id, subject_node) in get_children_map(&source_node) {
+                    let patient_tags =
+                        load_meta_tags(&subject_node, &format!("{}.json", subject_id));
 
-                            let instances = get_children_map(&series_node);
-                            for (instance_id, instance_node) in instances {
-                                let blob_hash = instance_node.borrow().self_hash.ok_or_else(|| {
-                                    format!("instance node {} missing self_hash", instance_id)
-                                })?;
+                    for (study_id, study_node) in get_children_map(&subject_node) {
+                        let study_tags =
+                            load_meta_tags(&study_node, &format!("{}.json", study_id));
 
-                                let nifti_bytes =
-                                    crate::files::lfs::read_file_content_for_write(&self.repo_root, &blob_hash)?;
+                        for (series_id, series_node) in get_children_map(&study_node) {
+                            let series_tags =
+                                load_meta_tags(&series_node, &format!("{}.json", series_id));
 
-                                let dcm_bytes = if (nifti_bytes.len() >= 132
-                                    && &nifti_bytes[128..132] == b"DICM")
-                                    || (nifti_bytes.len() >= 4
-                                        && &nifti_bytes[0..2] == &[0x02, 0x00])
-                                {
-                                    nifti_bytes
-                                } else {
-                                    match extract_nifti_pixel_data(&nifti_bytes) {
-                                        Ok(px) => reconstruct_dicom_bytes(
-                                            &patient_tags,
-                                            &study_tags,
-                                            &series_tags,
-                                            px.rows,
-                                            px.cols,
-                                            px.bits_allocated,
-                                            &px.pixel_data,
-                                            &instance_id,
-                                        )?,
-                                        Err(_) => {
-                                            // Non-NIfTI / non-DICOM payload: preserve blob as-is
-                                            nifti_bytes
-                                        }
-                                    }
-                                };
-
-                                let dcm_filename = if instance_id.ends_with(".dcm") {
-                                    instance_id.clone()
-                                } else if let Some(stripped) = instance_id.strip_suffix(".nii.gz") {
-                                    format!("{}.dcm", stripped)
-                                } else if let Some(stripped) = instance_id.strip_suffix(".nii") {
-                                    format!("{}.dcm", stripped)
-                                } else {
-                                    format!("{}.dcm", instance_id)
-                                };
-
+                            for (instance_id, instance_node) in get_children_map(&series_node) {
+                                let blob_hash =
+                                    instance_node.borrow().self_hash.ok_or_else(|| {
+                                        format!("instance node {} missing self_hash", instance_id)
+                                    })?;
+                                let dcm_filename = dcm_display_name(&instance_id);
                                 let view_attrs = ViewAttributes {
                                     subject: &subject_id,
                                     study: &study_id,
@@ -340,30 +382,91 @@ impl View for Dicom {
                                     source: &source_id,
                                     task: &task_id,
                                 };
-                                let (rel_path, sidecar_content) = self.view(&view_attrs);
-                                let target_file = self.repo_root.join(&rel_path);
+                                let (base_rel_path, sidecar_base) = self.view(&view_attrs);
+                                *path_counts.entry(base_rel_path.clone()).or_insert(0) += 1;
 
-                                if let Some(parent) = target_file.parent() {
-                                    fs::create_dir_all(parent).map_err(|e| {
-                                        format!("failed to create dir {}: {}", parent.display(), e)
-                                    })?;
-                                }
-
-                                fs::write(&target_file, &dcm_bytes).map_err(|e| {
-                                    format!("failed to write {}: {}", target_file.display(), e)
-                                })?;
-
-                                // Write .view.<instance_id> sidecar file
-                                if let Some(parent) = target_file.parent() {
-                                    let sidecar_file = parent.join(format!(".view.{}", dcm_filename));
-                                    fs::write(&sidecar_file, format!("{}\n", sidecar_content.trim_end())).map_err(|e| {
-                                        format!("failed to write sidecar {}: {}", sidecar_file.display(), e)
-                                    })?;
-                                }
+                                pending.push(PendingDicomWrite {
+                                    task_id: task_id.clone(),
+                                    source_id: source_id.clone(),
+                                    instance_id,
+                                    dcm_filename,
+                                    base_rel_path,
+                                    sidecar_base,
+                                    blob_hash,
+                                    patient_tags: patient_tags.clone(),
+                                    study_tags: study_tags.clone(),
+                                    series_tags: series_tags.clone(),
+                                });
                             }
                         }
                     }
                 }
+            }
+        }
+
+        // Pass 2: Materialize bytes before cleaning workspace so missing LFS/objects fail cleanly
+        let mut materialized: Vec<(PathBuf, String, Vec<u8>, String)> =
+            Vec::with_capacity(pending.len());
+        for entry in pending {
+            let nifti_bytes =
+                crate::files::lfs::read_file_content_for_write(&self.repo_root, &entry.blob_hash)?;
+
+            let dcm_bytes = if (nifti_bytes.len() >= 132 && &nifti_bytes[128..132] == b"DICM")
+                || (nifti_bytes.len() >= 4 && &nifti_bytes[0..2] == &[0x02, 0x00])
+            {
+                nifti_bytes
+            } else {
+                match extract_nifti_pixel_data(&nifti_bytes) {
+                    Ok(px) => reconstruct_dicom_bytes(
+                        &entry.patient_tags,
+                        &entry.study_tags,
+                        &entry.series_tags,
+                        px.rows,
+                        px.cols,
+                        px.bits_allocated,
+                        &px.pixel_data,
+                        &entry.instance_id,
+                    )?,
+                    Err(_) => nifti_bytes,
+                }
+            };
+
+            let collides = path_counts.get(&entry.base_rel_path).copied().unwrap_or(0) > 1;
+            let (rel_path, disk_filename, sidecar_bytes) = if collides {
+                let disambig =
+                    format!("{}__{}__{}", entry.task_id, entry.source_id, entry.dcm_filename);
+                let rel = entry.base_rel_path.with_file_name(&disambig);
+                let sc = format!(
+                    "{}\n{}\n",
+                    entry.sidecar_base.trim_end(),
+                    entry.instance_id
+                );
+                (rel, disambig, sc)
+            } else {
+                let sc = format!("{}\n", entry.sidecar_base.trim_end());
+                (entry.base_rel_path, entry.dcm_filename, sc)
+            };
+
+            materialized.push((rel_path, disk_filename, dcm_bytes, sidecar_bytes));
+        }
+
+        crate::views::utils::clean_workspace(&self.repo_root)?;
+
+        for (rel_path, disk_filename, dcm_bytes, sidecar_bytes) in materialized {
+            let target_file = self.repo_root.join(&rel_path);
+            if let Some(parent) = target_file.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create dir {}: {}", parent.display(), e)
+                })?;
+            }
+            fs::write(&target_file, &dcm_bytes).map_err(|e| {
+                format!("failed to write {}: {}", target_file.display(), e)
+            })?;
+            if let Some(parent) = target_file.parent() {
+                let sidecar_file = parent.join(format!(".view.{}", disk_filename));
+                fs::write(&sidecar_file, &sidecar_bytes).map_err(|e| {
+                    format!("failed to write sidecar {}: {}", sidecar_file.display(), e)
+                })?;
             }
         }
 
@@ -423,9 +526,9 @@ impl View for Dicom {
         };
 
         let tasks = get_children_map(root);
-        for (_task_id, task_node) in tasks {
+        for (task_id, task_node) in tasks {
             let sources = get_children_map(&task_node);
-            for (_source_id, source_node) in sources {
+            for (source_id, source_node) in sources {
                 let subjects = get_children_map(&source_node);
                 for (subject_id, subject_node) in subjects {
                     process_ancestor(&subject_node)?;
@@ -440,19 +543,45 @@ impl View for Dicom {
 
                             let instances = get_children_map(&series_node);
                             for (instance_id, instance_node) in instances {
-                                let mut disk_path = self
-                                    .repo_root
-                                    .join(&subject_id)
-                                    .join(&study_id)
-                                    .join(&series_id)
-                                    .join(&instance_id);
+                                let dcm_name = dcm_display_name(&instance_id);
+                                let disambig_dcm =
+                                    format!("{}__{}__{}", task_id, source_id, dcm_name);
+                                let recorded_path = self.indexed_paths.borrow().get(&(
+                                    task_id.clone(),
+                                    source_id.clone(),
+                                    subject_id.clone(),
+                                    study_id.clone(),
+                                    series_id.clone(),
+                                    instance_id.clone(),
+                                )).cloned();
 
-                                if !disk_path.exists() {
-                                    disk_path = PathBuf::from(&subject_id)
-                                        .join(&study_id)
-                                        .join(&series_id)
-                                        .join(&instance_id);
-                                }
+                                let disk_path = recorded_path
+                                    .filter(|p| p.exists())
+                                    .or_else(|| {
+                                        let p = self
+                                            .repo_root
+                                            .join(&subject_id)
+                                            .join(&study_id)
+                                            .join(&series_id)
+                                            .join(&dcm_name);
+                                        p.exists().then_some(p)
+                                    })
+                                    .or_else(|| {
+                                        let p = self
+                                            .repo_root
+                                            .join(&subject_id)
+                                            .join(&study_id)
+                                            .join(&series_id)
+                                            .join(&disambig_dcm);
+                                        p.exists().then_some(p)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        self.repo_root
+                                            .join(&subject_id)
+                                            .join(&study_id)
+                                            .join(&series_id)
+                                            .join(&instance_id)
+                                    });
 
                                 if disk_path.exists() {
                                     let should_convert = {
@@ -462,18 +591,33 @@ impl View for Dicom {
 
                                     if should_convert {
                                         let nifti_bytes = dicom_to_nifti2(&disk_path)?;
-                                        let rel_path = disk_path.strip_prefix(&self.repo_root).unwrap_or(&disk_path);
+                                        let canonical_rel = PathBuf::from(&subject_id)
+                                            .join(&study_id)
+                                            .join(&series_id)
+                                            .join(&instance_id);
 
-                                        if crate::files::lfs::is_lfs_tracked(&self.repo_root, rel_path) {
+                                        if crate::files::lfs::is_lfs_tracked(
+                                            &self.repo_root,
+                                            &canonical_rel,
+                                        ) {
                                             let raw_hash = crate::files::hash::hash_raw(&nifti_bytes);
-                                            crate::files::lfs::stage_lfs_bytes(&self.repo_root, &nifti_bytes, &raw_hash)?;
-                                            let pointer_hash = crate::files::lfs::create_and_store_lfs_pointer(&self.repo_root, &raw_hash)?;
+                                            crate::files::lfs::stage_lfs_bytes(
+                                                &self.repo_root,
+                                                &nifti_bytes,
+                                                &raw_hash,
+                                            )?;
+                                            let pointer_hash =
+                                                crate::files::lfs::create_and_store_lfs_pointer(
+                                                    &self.repo_root,
+                                                    &raw_hash,
+                                                )?;
 
                                             let mut inst = instance_node.borrow_mut();
                                             inst.self_hash = Some(pointer_hash);
                                             inst.valid_self_hash = true;
                                         } else {
-                                            let blob_hash = hash_bytes(&nifti_bytes, ObjectType::Blob);
+                                            let blob_hash =
+                                                hash_bytes(&nifti_bytes, ObjectType::Blob);
 
                                             make_object_from_bytes_in(
                                                 &nifti_bytes,
@@ -575,7 +719,7 @@ mod tests {
         assert_eq!(dicom.subject.as_deref(), Some("subject_001"));
         assert_eq!(dicom.study.as_deref(), Some("study_001"));
         assert_eq!(dicom.series.as_deref(), Some("series_001"));
-        assert_eq!(dicom.instance.as_deref(), Some("instance_001.dcm"));
+        assert_eq!(dicom.instance.as_deref(), Some("instance_001.nii"));
         assert_eq!(dicom.source.as_deref(), Some("clinic"));
         assert_eq!(dicom.task.as_deref(), Some("data"));
     }
@@ -645,13 +789,13 @@ mod tests {
             }
         }
 
-        // Navigate tree: data -> clinic -> subject_001 -> study_001 -> series_001 -> instance_001.dcm
+        // Navigate tree: data -> clinic -> subject_001 -> study_001 -> series_001 -> instance_001.nii
         let task_node = get_child(&tree.root, "data").expect("data node");
         let source_node = get_child(&task_node, "clinic").expect("clinic node");
         let subject_node = get_child(&source_node, "subject_001").expect("subject node");
         let study_node = get_child(&subject_node, "study_001").expect("study node");
         let series_node = get_child(&study_node, "series_001").expect("series node");
-        let instance_node = get_child(&series_node, "instance_001.dcm").expect("instance_001 node");
+        let instance_node = get_child(&series_node, "instance_001.nii").expect("instance_001.nii node");
 
         // 3. Ancestor nodes (subject, study, series) have meta nodes in objects
         let sub_borrow = subject_node.borrow();
@@ -749,5 +893,50 @@ mod tests {
         assert_eq!(px.cols, 256);
         assert_eq!(px.bits_allocated, 16);
         assert_eq!(px.data.len(), 256 * 256 * 2);
+    }
+
+    #[test]
+    fn test_dicom_multi_source_collision_disambiguation_and_smart_nii() {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let repo_dir = PathBuf::from(format!("_tmp_dicom_multi_{}_{}", std::process::id(), id));
+        let _guard = TempDirGuard(repo_dir.clone());
+
+        crate::core::init::init_at(&repo_dir);
+        crate::tester::generate::sample::smart(&repo_dir, &[], 1, 1, 1, 2);
+        add_in(&repo_dir).expect("add_in smart");
+        let index_path = repo_dir.join(".git-med/index");
+        let tree = load_or_init_tree(&index_path).expect("load tree");
+
+        let mut dicom_view = Dicom::new(&repo_dir);
+        dicom_view.write(&tree.root).expect("dicom write multi-source");
+
+        let series_dir = repo_dir.join("subject_001/study_001/series_001");
+        let expected_names = [
+            ("data__clinic__instance_001.dcm", "clinic", "data", "instance_001.nii"),
+            ("data__k-space__instance_001.dcm", "k-space", "data", "instance_001.nii"),
+            (
+                "segmentation__consensus__instance_001_seg.dcm",
+                "consensus",
+                "segmentation",
+                "instance_001_seg.nii.gz",
+            ),
+            (
+                "segmentation__model_v1__instance_001_seg.dcm",
+                "model_v1",
+                "segmentation",
+                "instance_001_seg.nii.gz",
+            ),
+        ];
+        for (fname, exp_src, exp_task, exp_inst) in expected_names {
+            let fp = series_dir.join(fname);
+            assert!(fp.is_file(), "expected disambiguated file {}", fname);
+            let sc = series_dir.join(format!(".view.{}", fname));
+            assert!(sc.is_file(), "expected sidecar .view.{}", fname);
+            let attrs = dicom_view.index(&fp);
+            assert_eq!(attrs.source.as_deref(), Some(exp_src));
+            assert_eq!(attrs.task.as_deref(), Some(exp_task));
+            assert_eq!(attrs.instance.as_deref(), Some(exp_inst));
+        }
     }
 }

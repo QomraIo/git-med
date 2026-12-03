@@ -94,18 +94,9 @@ pub fn branch_in(repo_root: &Path, branch_name: &str) -> Result<(), String> {
         None
     };
 
-    // 1- Update HEAD
-    let head_path = git_med_dir.join("HEAD");
-    let head_content = format!("ref: refs/heads/{}\n", rel_ref);
-    fs::write(&head_path, head_content)
-        .map_err(|e| format!("failed to update HEAD {}: {}", head_path.display(), e))?;
-
-    // 2- If new, create a new ref
+    // 1- Determine target commit before mutating HEAD or refs
+    let mut new_ref_hex: Option<String> = None;
     let commit_for_tree = if is_new {
-        if let Some(parent) = target_ref_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create ref dir {}: {}", parent.display(), e))?;
-        }
         // Check if a remote tracking branch exists under refs/remotes/origin/
         let remote_tracking_path = git_med_dir.join("refs/remotes/origin").join(rel_ref);
         let remote_hex = if remote_tracking_path.is_file() {
@@ -120,25 +111,44 @@ pub fn branch_in(repo_root: &Path, branch_name: &str) -> Result<(), String> {
             .or(prior_commit_opt.as_deref());
 
         if let Some(hex) = hex_to_use {
-            fs::write(&target_ref_path, format!("{}\n", hex))
-                .map_err(|e| format!("failed to write ref {}: {}", target_ref_path.display(), e))?;
+            new_ref_hex = Some(hex.to_string());
             Some(Hash::from_hex(hex).map_err(|e| format!("invalid commit hash: {}", e))?)
         } else {
-            // No prior commits exist (unborn repository)
-            File::create(&target_ref_path)
-                .map_err(|e| format!("failed to create empty ref {}: {}", target_ref_path.display(), e))?;
             None
         }
     } else {
         target_commit_opt
     };
 
-    // 3- Use the helper function to create the tree and save the new index
+    // 2- Load target tree and lazily download any missing raw LFS objects from remote
     let tree = if let Some(commit_hash) = commit_for_tree {
-        load_tree_from_commit_in(repo_root, &commit_hash)?
+        let t = load_tree_from_commit_in(repo_root, &commit_hash)?;
+        crate::remote::client::ensure_tree_lfs_downloaded_in(repo_root, &t.root, Some("origin"))?;
+        t
     } else {
         Tree::new("")
     };
+
+    // 3- Update HEAD and create branch ref (if new)
+    let head_path = git_med_dir.join("HEAD");
+    let head_content = format!("ref: refs/heads/{}\n", rel_ref);
+    fs::write(&head_path, head_content)
+        .map_err(|e| format!("failed to update HEAD {}: {}", head_path.display(), e))?;
+
+    if is_new {
+        if let Some(parent) = target_ref_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create ref dir {}: {}", parent.display(), e))?;
+        }
+        if let Some(hex) = new_ref_hex {
+            fs::write(&target_ref_path, format!("{}\n", hex))
+                .map_err(|e| format!("failed to write ref {}: {}", target_ref_path.display(), e))?;
+        } else {
+            // No prior commits exist (unborn repository)
+            File::create(&target_ref_path)
+                .map_err(|e| format!("failed to create empty ref {}: {}", target_ref_path.display(), e))?;
+        }
+    }
 
     let index_path = git_med_dir.join("index");
     tree.save(&index_path)
