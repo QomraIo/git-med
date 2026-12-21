@@ -40,7 +40,7 @@ GIT_MED_FORGE_MEMORY_DB=true
 # Or set DSQL_CLUSTER_ENDPOINT for persistent Aurora DSQL
 
 GIT_MED_FORGE_S3_ENABLED=true
-S3_BUCKET_NAME=my-git-med-datasets
+GIT_MED_FORGE_S3_BUCKET=my-git-med-datasets
 AWS_REGION=eu-north-1
 AWS_ACCESS_KEY_ID=AKIA...
 AWS_SECRET_ACCESS_KEY=...

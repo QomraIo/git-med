@@ -102,7 +102,7 @@ cargo build --release
   --data-dir ./data/repositories
 ```
 
-For production/persistent storage, configure `.env` with `GIT_MED_FORGE_PORT=8080`, `DSQL_CLUSTER_ENDPOINT`, `S3_BUCKET_NAME`, `AWS_REGION`, `AUTH0_DOMAIN`, and `AUTH0_CLIENT_ID`, then start `./target/release/git-med-forge`.
+For production/persistent storage, configure `.env` with `GIT_MED_FORGE_PORT=8080`, `DSQL_CLUSTER_ENDPOINT`, `GIT_MED_FORGE_S3_BUCKET`, `AWS_REGION`, `AUTH0_DOMAIN`, and `AUTH0_CLIENT_ID`, then start `./target/release/git-med-forge`.
 
 ### Verify Server Health & Seed a Local Test User
 ```bash

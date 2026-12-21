@@ -13,8 +13,8 @@ When both Auth0 and S3 are configured on `git-med-forge`:
 
 - **Auth0 OIDC**: `git-med login` exchanges username/password with Auth0 (`/oauth/token`) for an RS256-signed JWT (`id_token` / `access_token`), caches it in `~/.git-med/credentials`, and `git-med-forge` validates every request against `https://<AUTH0_DOMAIN>/.well-known/jwks.json`.
 - **Amazon S3**:
-  - Repository metadata, refs, and commit/tree objects are synced to `s3://<S3_BUCKET_NAME>/<GIT_PATH><owner>/<repo>/...` (default `git/`).
-  - Raw medical binary payloads (LFS) are uploaded and downloaded directly between `git-med` and S3 using short-lived presigned URLs under `s3://<S3_BUCKET_NAME>/<LFS_PATH><owner>/<repo>/<blake3_hash>` (default `lfs/`).
+  - Repository metadata, refs, and commit/tree objects are synced to `s3://<GIT_MED_FORGE_S3_BUCKET>/<GIT_PATH><owner>/<repo>/...` (default `git/`).
+  - Raw medical binary payloads (LFS) are uploaded and downloaded directly between `git-med` and S3 using short-lived presigned URLs under `s3://<GIT_MED_FORGE_S3_BUCKET>/<LFS_PATH><owner>/<repo>/<blake3_hash>` (default `lfs/`).
 
 ---
 
@@ -69,7 +69,7 @@ When both Auth0 and S3 are configured on `git-med-forge`:
 }
 ```
 
-3. Record `S3_BUCKET_NAME`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`.
+3. Record `GIT_MED_FORGE_S3_BUCKET`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`.
 
 ---
 
@@ -87,9 +87,9 @@ GIT_MED_FORGE_DATA_DIR=/data/repositories
 GIT_MED_FORGE_MEMORY_DB=true
 # DSQL_CLUSTER_ENDPOINT=your-cluster.dsql.eu-north-1.on.aws
 
-# AWS S3 storage (auto-enables S3 when S3_BUCKET_NAME is set; leave local_storage disabled)
+# AWS S3 storage (auto-enables S3 when GIT_MED_FORGE_S3_BUCKET is set; leave local_storage disabled)
 GIT_MED_FORGE_S3_ENABLED=true
-S3_BUCKET_NAME=my-git-med-datasets
+GIT_MED_FORGE_S3_BUCKET=my-git-med-datasets
 AWS_REGION=eu-north-1
 AWS_ACCESS_KEY_ID=AKIA...
 AWS_SECRET_ACCESS_KEY=...
@@ -214,7 +214,7 @@ Because the repository visibility is `private`, unauthenticated requests are rej
   - Verify `AUTH0_CLIENT_SECRET` is set in `.env` and that the **Password** grant type is enabled on your Auth0 application.
   - Check that `AUTH0_CONNECTION` matches the exact name of your Auth0 database connection (default `Username-Password-Authentication`).
 - **`S3 storage is disabled on remote server` (`HTTP 501`)**:
-  - Confirm `S3_BUCKET_NAME` is non-empty and `GIT_MED_FORGE_S3_ENABLED` is not set to `false`.
+  - Confirm `GIT_MED_FORGE_S3_BUCKET` is non-empty and `GIT_MED_FORGE_S3_ENABLED` is not set to `false`.
   - Do not pass `--local_storage` if you intend to enforce S3-only storage; without `--local_storage`, `git-med-forge` fails closed whenever S3 is misconfigured.
 - **Presigned S3 upload/download `403 SignatureDoesNotMatch` or region error**:
-  - Make sure `AWS_REGION` matches the actual region of `S3_BUCKET_NAME` and that the IAM key has `s3:PutObject`, `s3:GetObject`, `s3:ListBucket`, and `s3:DeleteObject` permissions.
+  - Make sure `AWS_REGION` matches the actual region of `GIT_MED_FORGE_S3_BUCKET` and that the IAM key has `s3:PutObject`, `s3:GetObject`, `s3:ListBucket`, and `s3:DeleteObject` permissions.
