@@ -159,12 +159,18 @@ fn chrono_now_iso() -> String {
 // ==================== CLI Commands ====================
 
 #[derive(Debug, Deserialize)]
+struct LoginUserPayload {
+    handle: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct LoginResponsePayload {
     status: Option<String>,
     token_type: Option<String>,
     access_token: Option<String>,
     message: Option<String>,
     error: Option<String>,
+    user: Option<LoginUserPayload>,
 }
 
 /// Handler for `git-med login [options]`.
@@ -172,6 +178,7 @@ pub fn login(args: &[String]) {
     let mut server = String::new();
     let mut username = String::new();
     let mut password = String::new();
+    let mut pat_token = String::new();
 
     let mut i = 2;
     while i < args.len() {
@@ -188,6 +195,10 @@ pub fn login(args: &[String]) {
                 password = args[i + 1].clone();
                 i += 2;
             }
+            "--token" | "-t" if i + 1 < args.len() => {
+                pat_token = args[i + 1].clone();
+                i += 2;
+            }
             other if other.starts_with("--server=") => {
                 server = other.strip_prefix("--server=").unwrap().to_string();
                 i += 1;
@@ -200,6 +211,10 @@ pub fn login(args: &[String]) {
                 password = other.strip_prefix("--password=").unwrap().to_string();
                 i += 1;
             }
+            other if other.starts_with("--token=") => {
+                pat_token = other.strip_prefix("--token=").unwrap().to_string();
+                i += 1;
+            }
             _ => {
                 i += 1;
             }
@@ -207,46 +222,48 @@ pub fn login(args: &[String]) {
     }
 
     if server.is_empty() {
-        print!("Server [http://localhost:3000]: ");
+        print!("Server [https://datasets.qomra.io]: ");
         let _ = io::stdout().flush();
         let mut input = String::new();
         if io::stdin().read_line(&mut input).is_ok() && !input.trim().is_empty() {
             server = input.trim().to_string();
         } else {
-            server = "http://localhost:3000".to_string();
+            server = "https://datasets.qomra.io".to_string();
         }
     }
 
-    if username.is_empty() {
-        print!("Username: ");
-        let _ = io::stdout().flush();
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).is_ok() {
-            username = input.trim().to_string();
-        }
-    }
-
-    if username.is_empty() {
-        eprintln!("fatal: username cannot be empty");
-        std::process::exit(1);
-    }
-
-    if password.is_empty() {
-        print!("Password: ");
-        let _ = io::stdout().flush();
-        match rpassword::read_password() {
-            Ok(pass) => password = pass.trim().to_string(),
-            Err(_) => {
-                let mut input = String::new();
-                let _ = io::stdin().read_line(&mut input);
-                password = input.trim().to_string();
+    if pat_token.is_empty() {
+        if username.is_empty() {
+            print!("Email or @handle: ");
+            let _ = io::stdout().flush();
+            let mut input = String::new();
+            if io::stdin().read_line(&mut input).is_ok() {
+                username = input.trim().to_string();
             }
         }
-    }
 
-    if password.is_empty() {
-        eprintln!("fatal: password cannot be empty");
-        std::process::exit(1);
+        if password.is_empty() {
+            print!("Password or Qomra PAT (pat_...): ");
+            let _ = io::stdout().flush();
+            match rpassword::read_password() {
+                Ok(pass) => password = pass.trim().to_string(),
+                Err(_) => {
+                    let mut input = String::new();
+                    let _ = io::stdin().read_line(&mut input);
+                    password = input.trim().to_string();
+                }
+            }
+        }
+
+        if password.is_empty() {
+            eprintln!("fatal: password or PAT cannot be empty");
+            std::process::exit(1);
+        }
+
+        if username.is_empty() && !password.starts_with("pat_") {
+            eprintln!("fatal: email or @handle is required when logging in with a password");
+            std::process::exit(1);
+        }
     }
 
     println!("==> Authenticating with {}...", server);
@@ -254,12 +271,14 @@ pub fn login(args: &[String]) {
     let server_clean = server.trim_end_matches('/').to_string();
     let login_url = format!("{}/api/v1/auth/login", server_clean);
     let u_login = username.clone();
+    let token_opt = (!pat_token.is_empty()).then_some(pat_token.clone());
 
     let res = crate::core::block_on(async move {
         let client = reqwest::Client::new();
         let payload = serde_json::json!({
             "username": u_login,
             "password": password,
+            "token": token_opt,
             "server": server_clean
         });
         let body_bytes = serde_json::to_vec(&payload)
@@ -285,7 +304,8 @@ pub fn login(args: &[String]) {
         if status.is_success() {
             if let Some(token) = parsed.access_token {
                 let token_type = parsed.token_type.unwrap_or_else(|| "Bearer".to_string());
-                Ok((token, token_type))
+                let resolved_handle = parsed.user.and_then(|u| u.handle);
+                Ok((token, token_type, resolved_handle))
             } else {
                 Err("Missing access token in server response".to_string())
             }
@@ -299,12 +319,15 @@ pub fn login(args: &[String]) {
     });
 
     match res {
-        Ok((token, token_type)) => {
-            if let Err(e) = save_token_for_server(&server, &username, &token, &token_type) {
+        Ok((token, token_type, resolved_handle)) => {
+            let display_user = resolved_handle
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| username.clone());
+            if let Err(e) = save_token_for_server(&server, &display_user, &token, &token_type) {
                 eprintln!("warning: failed to save credentials to disk: {}", e);
             } else {
                 let creds_file = get_credentials_path();
-                println!("  [PASS] Successfully logged in as {}!", username);
+                println!("  [PASS] Successfully logged in as {}!", display_user);
                 println!("  Credentials saved to {}", creds_file.display());
             }
         }
