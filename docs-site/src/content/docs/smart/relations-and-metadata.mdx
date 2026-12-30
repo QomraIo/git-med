@@ -1,0 +1,377 @@
+---
+title: Metadata, Sidecars & Cross-Level Relations
+description: How SMART attaches JSON metadata, enforces a self-contained data/open boundary, and resolves implicit and explicit cross-level file relations.
+sidebar:
+  label: Metadata, Sidecars & Relations
+  order: 4
+---
+
+import { Aside, Tabs, TabItem, FileTree, Card, CardGrid } from '@astrojs/starlight/components';
+import RelationsScopeDiagram from '../../../components/smart/RelationsScopeDiagram.astro';
+
+Once your files live in the [6-level SMART hierarchy](/git-med/smart/hierarchy/), two practical questions arise: *where do descriptive attributes live?* and *how does a mask, detection, or report declare which scans it belongs to?*
+
+SMART answers both using plain `.json` files designed around progressive disclosure. Most datasets work out of the box with **zero relation config**, mixed-stream datasets take **one line in `_meta.json`**, and complex multi-series clinical workflows are captured cleanly with explicit `.relations.json` sidecars.
+
+## JSON Metadata & Sidecar Conventions
+
+Every metadata and relation file in SMART is plain `.json` — diff-friendly in Git, visible in standard file browsers, and effortless to parse in any language.
+
+| File | Allowed Levels | Purpose |
+| :--- | :--- | :--- |
+| `smart.json` | `L0` (repo root) | Declares the repository standard version: `{"smart_version": "0.1.0-rc"}`. |
+| `_meta.json` | `L0`–`L5` (any folder) | Visible directory metadata; cascades downward (deeper overrides shallower). |
+| `<exact_filename>.meta.json` | `L3`–`L6` (file or atomic dir) | Per-file metadata sidecar appended to the **exact full filename**. |
+| `<exact_filename>.relations.json` | `L3`–`L6` (file or atomic dir) | Explicit relation override appended to the **exact full filename**. |
+
+<Aside type="tip" title="Always append sidecars to the exact full filename">
+
+**Never strip extensions** such as `.gz` or `.nii` when naming a sidecar. Append `.meta.json` or `.relations.json` directly to the complete filename (or atomic `*.ome.zarr` directory name):
+
+- **Correct:** `label.nii.gz` → `label.nii.gz.meta.json` and `label.nii.gz.relations.json`
+- **Correct:** `slide_01.ome.zarr/` → `slide_01.ome.zarr.meta.json`
+- **Incorrect:** `label.meta.json` or `label.nii.meta.json`
+
+Keeping the exact filename prevents collisions when `scan.nii.gz` and `scan.json` coexist, and turns sidecar lookup into a single string concatenation.
+
+</Aside>
+
+Here is how those four JSON files sit alongside imaging and segmentation files:
+
+<FileTree>
+
+- **smart.json** L0 root manifest
+- **_meta.json** L0 repository defaults
+- data/
+  - raw/
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - pathology-he/
+          - slide_01.ome.zarr/
+          - **slide_01.ome.zarr.meta.json** Exact sibling sidecar
+- segmentation/
+  - nnunet-v2/
+    - **_meta.json** L2 source metadata & target_sources
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - **_meta.json** L4 study override
+        - label.nii.gz
+        - **label.nii.gz.meta.json** Exact file metadata sidecar
+        - **label.nii.gz.relations.json** Optional explicit relation override
+
+</FileTree>
+
+## Directory Metadata Inheritance (`_meta.json`)
+
+Visible `_meta.json` files can be placed at any directory level from `L0` through `L5`. Metadata resolves top-down from `L0` to `L5` and finally to `<exact_filename>.meta.json`, with **deeper keys overriding shallower keys**.
+
+That lets you define shared attributes once at the `{source}` level (such as model checkpoint info, `"target_sources"`, or `"assisted_by"`) and override only what changes for a specific study or file.
+
+<Tabs>
+  <TabItem label="L2 Source (_meta.json)">
+
+```json title="segmentation/nnunet-v2/_meta.json"
+{
+  "model": "nnunet-v2",
+  "checkpoint": "brats-2026-v2.4",
+  "target_sources": ["data/raw"],
+  "qc_status": "pending"
+}
+```
+
+  </TabItem>
+  <TabItem label="L4 Study (_meta.json)">
+
+```json title="segmentation/nnunet-v2/550e8400-e29b-41d4-a716-446655440000/study-2026-01/_meta.json"
+{
+  "qc_status": "verified",
+  "reviewed_by_source": "rdr-01"
+}
+```
+
+  </TabItem>
+  <TabItem label="L4 Sidecar (.meta.json)">
+
+```json title="segmentation/nnunet-v2/550e8400-e29b-41d4-a716-446655440000/study-2026-01/label.nii.gz.meta.json"
+{
+  "lesion_volume_ml": 14.8
+}
+```
+
+  </TabItem>
+  <TabItem label="Effective Merged Metadata">
+
+```json title="Resolved metadata for label.nii.gz"
+{
+  "model": "nnunet-v2",
+  "checkpoint": "brats-2026-v2.4",
+  "target_sources": ["data/raw"],
+  "qc_status": "verified",
+  "reviewed_by_source": "rdr-01",
+  "lesion_volume_ml": 14.8
+}
+```
+
+Notice how `qc_status` cleanly updated from `"pending"` to `"verified"` while inherited keys remained intact.
+
+  </TabItem>
+</Tabs>
+
+## Self-Contained `data/open/`
+
+Clinical repositories routinely store internal study identifiers or institutional notes in `L0` `_meta.json` or `data/_meta.json`, while keeping full clinical scans in `data/raw/` gated behind `git-med` approval. If `data/open/` inherited parent metadata automatically, private context could silently leak into an external share.
+
+SMART therefore enforces a hard boundary around `data/open/`:
+
+1. **Zero outside metadata inheritance:** `data/open/` is completely **self-contained**. It **never** inherits private clinical `_meta.json` from `L0`, `data/`, or any sibling `data/*` folder (such as `data/raw/`). Inheritance inside the open view starts fresh at `data/open/_meta.json`.
+2. **Scrubbed NIfTI free-text headers:** NIfTI volumes placed in `data/open/` have their free-text header fields (`descrip`, `aux_file`, and `db_name`) scrubbed so patient details or clinical free-text cannot leak inside binary image headers.
+3. **Clean authorization boundary:** Combined with default `git-med` authorization — which puts private `data/*` streams behind approval — external collaborators can safely work with `data/open/` without exposure to restricted clinical metadata.
+
+<Aside type="caution" title="Do not rely on parent _meta.json inside data/open/">
+
+Any metadata intended for external users of `data/open/` must be declared explicitly inside `data/open/_meta.json` or deeper files within `data/open/`. Parent metadata from `L0` or `data/` is deliberately ignored.
+
+</Aside>
+
+## Cross-Level File Placement (`L3`–`L6`)
+
+Data and derived files do not all belong at `L6`. SMART lets you place a file at whichever entity level (`L3`, `L4`, `L5`, or `L6`) naturally matches its clinical scope:
+
+| Placement Level | Typical Use Case | Concrete Example |
+| :--- | :--- | :--- |
+| **`L3` (`{subject_uuid}`)** | Subject-wide artifact reused across aligned studies | `segmentation/rdr-01/<uuid>/eye_socket_mask.nii.gz` |
+| **`L4` (`{study}`)** | **Most common level for labels** — whole-study mask or report | `segmentation/nnunet-v2/<uuid>/study-2026-01/tumor_mask.nii.gz` |
+| **`L5` (`{series}`)** | Artifact targeting a single acquisition or modality | `segmentation/nnunet-v2/<uuid>/study-2026-01/t1ce/vessels.nii.gz` |
+| **`L6` (`{instance}`)** | Per-slice, per-frame, or single-slide output | `detection/yolo-v8/<uuid>/study-2026-01/ct/slice_042.json` |
+
+<Aside type="caution" title="Coordinate-space assumption for L3 subject masks">
+
+Reusing an `L3` subject-level spatial mask (such as an eye-socket bony mask) across multiple clinical studies assumes those studies are **co-registered in a matching coordinate space**. If longitudinal visits live in different coordinate spaces, apply a spatial transform from `registration/` or bind the mask to specific aligned studies using an explicit `.relations.json` sidecar.
+
+</Aside>
+
+## How Relations Resolve: Zero Config to Explicit Graphs
+
+SMART resolves which source files an artifact relates to across three progressive tiers. Start at Tier 1 and step up only when your dataset needs finer control.
+
+<RelationsScopeDiagram />
+
+### Tier 1: Zero-Config Default Implicit Scope
+
+When a file has **no `.relations.json` sidecar**, SMART infers its related files directly from its hierarchy level:
+
+> A file at level `L` relates to all files sharing the same `subject[/study[/series]]` prefix at level `L` and deeper (`>= L`), across `"target_sources"` minus `"exclude_sources"`.
+
+When neither key is set in `_meta.json`, the defaults are:
+
+- `"target_sources"`: `["data/*"]`
+- `"exclude_sources"`: `[]` (**no hidden magic exclusions**)
+
+Consider a standard brain tumor repository with zero relation config files:
+
+<FileTree>
+
+- data/
+  - raw/
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - t1ce/
+          - volume.nii.gz Matched by L4 mask (L6 is at or deeper than L4)
+        - flair/
+          - volume.nii.gz Matched by L4 mask (L6 is at or deeper than L4)
+      - study-2026-06/
+        - t1ce/
+          - volume.nii.gz Different study — NOT matched by study-2026-01 mask
+- segmentation/
+  - nnunet-v2/
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - **tumor_mask.nii.gz** L4 file (no .relations.json needed)
+
+</FileTree>
+
+Without a single line of configuration:
+- An **`L4` file** (`.../study-2026-01/tumor_mask.nii.gz`) automatically relates to all `data/*` files under `.../study-2026-01/` at `L4`, `L5`, and `L6` (both `t1ce/volume.nii.gz` and `flair/volume.nii.gz`).
+- An **`L5` file** (`.../study-2026-01/t1ce/vessels.nii.gz`) relates only to `data/*` files under `.../study-2026-01/t1ce/` (`L5` and `L6`).
+- An **`L3` file** (`.../550e8400-.../eye_socket_mask.nii.gz`) relates to `data/*` files under `.../550e8400-.../` across all studies (`L3`–`L6`, assuming aligned coordinate space).
+
+### Tier 2: One-Line Folder Scoping in `_meta.json`
+
+What happens when non-image streams — like `data/kspace`, `data/stimuli`, or `data/coil` — or a de-identified `data/open` copy live alongside `data/raw`?
+
+Because `"exclude_sources"` defaults to `[]` (SMART refuses to hide magic exclusions behind the scenes), `"target_sources": ["data/*"]` would also match `data/kspace` or `data/stimuli` for the same subject and study.
+
+Fix the **entire folder with one line** in `{task}/{source}/_meta.json`:
+
+<Tabs>
+  <TabItem label="Target Specific Streams">
+
+```json title="segmentation/nnunet-v2/_meta.json"
+{
+  "target_sources": ["data/raw"]
+}
+```
+
+Scopes every file under `segmentation/nnunet-v2/` exclusively to `data/raw/...`.
+
+  </TabItem>
+  <TabItem label="Exclude Non-Image Streams">
+
+```json title="segmentation/nnunet-v2/_meta.json"
+{
+  "exclude_sources": ["data/kspace", "data/stimuli", "data/open"]
+}
+```
+
+Keeps the default `["data/*"]` target while subtracting non-image and duplicate streams.
+
+  </TabItem>
+  <TabItem label="Combine Target & Exclude">
+
+```json title="report/rdr-01/_meta.json"
+{
+  "target_sources": ["data/*", "segmentation/nnunet-v2"],
+  "exclude_sources": ["data/kspace", "data/open"]
+}
+```
+
+A clinical report source can target both imaging streams and an upstream model's segmentations, while excluding `data/kspace` and `data/open`.
+
+  </TabItem>
+</Tabs>
+
+#### Exact Prefix-Matching Rules
+
+`"target_sources"` and `"exclude_sources"` are arrays of path prefixes evaluated on normalized forward-slash (`/`) paths relative to repository root:
+
+1. **Path-segment matching (never raw string prefix):** `data/raw` matches `data/raw/...` but does **not** match `data/raw2/...`.
+2. **Trailing `*` wildcard:** matches everything at that segment level and deeper — e.g., `data/*` matches `data/raw/...`, `data/open/...`, and `data/kspace/...`.
+3. **Exclude always overrides target:** if a candidate path matches both `"target_sources"` and `"exclude_sources"`, it is excluded.
+
+| Prefix Pattern | Candidate Path | Matches? | Why |
+| :--- | :--- | :--- | :--- |
+| `data/*` | `data/raw/550e.../study-01/t1ce/vol.nii.gz` | Yes | Trailing `*` matches `raw` and all deeper levels |
+| `data/raw` | `data/raw/550e.../study-01/t1ce/vol.nii.gz` | Yes | Exact path-segment prefix match |
+| `data/raw` | `data/raw2/550e.../study-01/t1ce/vol.nii.gz` | **No** | Segment boundary prevents matching `raw2` |
+| `target: ["data/*"]`, `exclude: ["data/kspace"]` | `data/kspace/550e.../study-01/t1ce/raw.h5` | **No** | `exclude_sources` overrides `target_sources` |
+
+### Tier 3: Explicit `.relations.json` for Multi-Series & Complex Clinical Workflows
+
+Implicit folder rules handle the majority of datasets cleanly, but clinical practice often crosses directory boundaries:
+
+- **Cross-series clinical labeling:** A clinician draws one fused segmentation stored at `se1/label.nii.gz` that references `se1/img1.nii.gz`, `se2/img2.nii.gz`, and `se3/img3.nii.gz` (while ignoring a fourth series `se4/`).
+- **Multi-organ or multi-modal workflows:** A report or composite label links an MRI volume, a CT series, and a whole-slide pathology `slide_01.ome.zarr` instance.
+- **Selective exclusions:** Targeting an entire study while explicitly excluding one motion-corrupted series.
+
+Place a sibling `<exact_filename>.relations.json` next to the artifact. When present, it **overrides** implicit scope resolution for that specific file via `include` / `exclude` or explicit target paths.
+
+<FileTree>
+
+- data/
+  - raw/
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - se1/
+          - img1.nii.gz Included explicitly
+        - se2/
+          - img2.nii.gz Included explicitly
+        - se3/
+          - img3.nii.gz Included explicitly
+        - se4/
+          - img4.nii.gz Ignored
+- segmentation/
+  - rdr-01/
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - se1/
+          - **label.nii.gz** Stored under se1
+          - **label.nii.gz.relations.json** Overrides implicit se1-only scope
+
+</FileTree>
+
+<Tabs>
+  <TabItem label="Cross-Series Label">
+
+```json title="segmentation/rdr-01/550e8400-e29b-41d4-a716-446655440000/study-2026-01/se1/label.nii.gz.relations.json"
+{
+  "include": [
+    "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/se1/img1.nii.gz",
+    "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/se2/img2.nii.gz",
+    "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/se3/img3.nii.gz"
+  ]
+}
+```
+
+Even though `label.nii.gz` lives inside `se1/`, its explicit `.relations.json` binds it cleanly to `se1/img1.nii.gz`, `se2/img2.nii.gz`, and `se3/img3.nii.gz`.
+
+  </TabItem>
+  <TabItem label="Include + Exclude">
+
+```json title="segmentation/rdr-01/550e8400-e29b-41d4-a716-446655440000/study-2026-01/tumor_mask.nii.gz.relations.json"
+{
+  "include": [
+    "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/*"
+  ],
+  "exclude": [
+    "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/se4/*"
+  ]
+}
+```
+
+Includes every series in `study-2026-01` except `se4/`.
+
+  </TabItem>
+  <TabItem label="Multi-Modal (MRI + WSI)">
+
+```json title="report/rdr-01/550e8400-e29b-41d4-a716-446655440000/study-2026-01/integrated_report.json.relations.json"
+{
+  "include": [
+    "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/t1ce/volume.nii.gz",
+    "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/pathology-he/slide_01.ome.zarr"
+  ]
+}
+```
+
+References both a volumetric NIfTI scan and an atomic Level-6 OME-Zarr whole-slide directory in one integrated clinical report.
+
+  </TabItem>
+</Tabs>
+
+<Aside type="note" title="Explicit overrides implicit for that file only">
+
+When `<exact_filename>.relations.json` is present, it **completely overrides** implicit scope resolution for that single file (it does not silently merge with `_meta.json` `"target_sources"`). Any sibling files without a `.relations.json` sidecar continue using the folder's implicit scope.
+
+</Aside>
+
+## Choosing the Right Scoping Mechanism
+
+| Mechanism | Config Effort | Scope | Best For |
+| :--- | :--- | :--- | :--- |
+| **Default Implicit Scope** | Zero files | Matches `subject[/study[/series]]` at `>= L` across `data/*` | Clean repositories where `data/` contains only target imaging streams |
+| **`_meta.json` (`target_sources` / `exclude_sources`)** | 1 line per `{source}` folder | Whole folder and subfolders (inherits downward) | Mixed streams (`data/raw` alongside `data/kspace`, `data/stimuli`, `data/open`) or task-to-task chaining |
+| **Explicit `.relations.json`** | 1 sidecar per exception file | Single file override | Cross-series labels (`se1` + `se2` + `se3`), multi-modal links, multi-organ splits, or non-aligned longitudinal scans |
+
+## Where to Go Next
+
+<CardGrid>
+  <Card title="The 6-Level Hierarchy & Sources" icon="list-format">
+
+Revisit tasks, `{source}` soft ownership, optional `<subject_uuid>` under `data/atlas` and `data/stimuli`, and atomic `*.ome.zarr/` instances. [Back to Hierarchy →](/git-med/smart/hierarchy/)
+
+  </Card>
+  <Card title="Segmentation & Harmonization" icon="puzzle">
+
+See how multi-layer `+1D` masks, PL0 composites, and cohort harmonization build on `_meta.json` and `.relations.json`. [Read the guide →](/git-med/smart/segmentation-and-harmonization/)
+
+  </Card>
+  <Card title="Formats & DICOM" icon="open-book">
+
+Understand how DICOM SOP UIDs, NIfTI scrubbing, and OME-Zarr integrate with SMART metadata. [Read the guide →](/git-med/smart/formats-and-dicom/)
+
+  </Card>
+  <Card title="SMART v0.1.0-rc Specification" icon="setting">
+
+Review the complete normative rules for metadata merging and relation resolution. [Read the specification →](/git-med/smart/specification/)
+
+  </Card>
+</CardGrid>

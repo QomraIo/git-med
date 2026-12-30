@@ -1,0 +1,318 @@
+---
+title: The 6-Level Hierarchy & Sources
+description: How SMART organizes medical imaging tasks, data streams, annotators, subjects, studies, series, and instances into a clean six-level directory tree.
+sidebar:
+  label: 6-Level Hierarchy & Sources
+  order: 3
+---
+
+import { Aside, Tabs, TabItem, FileTree, Card, CardGrid } from '@astrojs/starlight/components';
+import SmartTreeDiagram from '../../../components/smart/SmartTreeDiagram.astro';
+import SourceOwnershipDiagram from '../../../components/smart/SourceOwnershipDiagram.astro';
+
+If you walked through the [5-Minute Quickstart](/git-med/smart/quickstart/), you noticed something immediately different from subject-first layouts: SMART places `data/` and `segmentation/` at the root of the repository rather than starting with a subject folder.
+
+That top-down inversion solves three everyday headaches in medical imaging repositories at once. Acquired scans stay cleanly separated from derived outputs, independent models and clinicians never collide on the same folders in Git, and path-based access controls can open `data/open/` to collaborators while keeping private `data/*` streams behind approval.
+
+## The Six Levels (`L1`–`L6`)
+
+Every SMART repository follows one predictable path from root (`L0`) down to an individual instance (`L6`):
+
+```text
+L0: <repo_root>/smart.json
+    └── L1: {task}/
+        └── L2: {source}/
+            └── L3: {subject_uuid}/
+                └── L4: {study}/
+                    └── L5: {series}/
+                        └── L6: {instance}
+```
+
+<SmartTreeDiagram />
+
+Here is how a real multi-modal repository looks on disk with acquired MRI volumes, a de-identified open view, an AI model segmentation, and a clinician review side by side:
+
+<FileTree>
+
+- **smart.json** L0 root manifest (smart_version: 0.1.0-rc)
+- _meta.json Optional L0 repository metadata
+- **data/** L1 task: primary imaging & reference streams
+  - **open/** L2 source: self-contained de-identified view
+    - _meta.json Open-view metadata (no inheritance from parent)
+    - 550e8400-e29b-41d4-a716-446655440000/ L3 subject UUIDv4
+      - study-2026-01/ L4 study
+        - t1ce/ L5 series
+          - volume.nii.gz L6 instance (NIfTI headers scrubbed)
+  - **raw/** L2 source: private clinical acquisitions
+    - 550e8400-e29b-41d4-a716-446655440000/ L3 subject UUIDv4
+      - study-2026-01/ L4 study
+        - t1ce/ L5 series
+          - _meta.json Lossless DICOM series metadata
+          - t1ce.nii.gz L6 canonical .nii.gz volume
+        - flair/ L5 series
+          - flair.nii.gz L6 canonical .nii.gz volume
+- **segmentation/** L1 task: spatial masks
+  - **nnunet-v2/** L2 source: automated model operator
+    - _meta.json Source metadata & target_sources config
+    - 550e8400-e29b-41d4-a716-446655440000/ L3 subject UUIDv4
+      - study-2026-01/ L4 study
+        - tumor_mask.nii.gz L4 study-level label
+  - **rdr-01/** L2 source: clinical reader (opaque ID)
+    - _meta.json Includes optional assisted_by key
+    - 550e8400-e29b-41d4-a716-446655440000/ L3 subject UUIDv4
+      - study-2026-01/ L4 study
+        - tumor_mask.nii.gz L4 reviewed label
+
+</FileTree>
+
+| Level | Segment | Role | Concrete Example |
+| :--- | :--- | :--- | :--- |
+| **L0** | Repository root | Holds `smart.json` (`{"smart_version": "0.1.0-rc"}`) and optional root `_meta.json` | `brain-cohort/` |
+| **L1** | `{task}` | Lowercase, path-safe task category | `data`, `segmentation`, `report` |
+| **L2** | `{source}` | Data stream or task operator (soft ownership boundary) | `raw`, `open`, `nnunet-v2`, `rdr-01` |
+| **L3** | `{subject_uuid}` | Global lowercase UUIDv4 identifying one patient/subject | `550e8400-e29b-41d4-a716-446655440000` |
+| **L4** | `{study}` | Clinical encounter, visit, or timepoint (most common level for labels) | `study-2026-01`, `baseline` |
+| **L5** | `{series}` | Specific scan sequence, modality, or acquisition protocol | `t1ce`, `flair`, `ct-chest` |
+| **L6** | `{instance}` | Individual file (`.nii.gz`, `.json`, `.png`) or atomic directory (`*.ome.zarr/`) | `t1ce.nii.gz`, `slide_01.ome.zarr/` |
+
+### Global Subject Identity (`L3`)
+
+Every subject directory at `L3` uses a **global lowercase UUIDv4** (`[0-9a-f]`), such as `550e8400-e29b-41d4-a716-446655440000`.
+
+The rule is simple: **same UUID = same subject** — across longitudinal studies, across every `{task}` in the repository, and across merged repositories from different hospitals or research labs. You never collide on local sequential IDs like `sub-001` or expose hospital medical record numbers (MRNs) in file paths.
+
+<Aside type="note" title="Why flat UUID folders (no sharding)?">
+
+In SMART `v0.1.0-rc`, `<subject_uuid>` directories sit directly beneath `{source}/` with no hash-prefix sharding (such as `55/0e/550e8400-...`). Directory sharding is intentionally deferred past initial adoption so repositories remain flat, human-browsable, and effortless to script at initial scale.
+
+</Aside>
+
+## Tasks (`L1`)
+
+`L1` directories group repository content by scientific or clinical task. Task names are **lowercase and path-safe** (no spaces), and the taxonomy is intentionally extensible.
+
+| Standard `L1` Task | Purpose | Typical Contents |
+| :--- | :--- | :--- |
+| `data` | Primary imaging acquisitions and reference inputs | Volumetric `.nii.gz` scans (ingested from DICOM or research), WSI slides, atlases, k-space, stimuli |
+| `segmentation` | Voxel, pixel, or polygon masks | Tumor masks, organ parcellations, tissue masks |
+| `classification` | Categorical labels and scores | Diagnosis labels, BI-RADS grades, quality-control flags |
+| `detection` | Spatial localization outputs | 2D/3D bounding boxes, landmark coordinates, nodule centroids |
+| `report` | Structured or narrative findings | Clinical radiology reports, pathology summaries, LLM drafts |
+| `registration` | Spatial alignment artifacts | Affine matrices, deformation fields, co-registered transforms |
+| `generative` | Synthetic or reconstructed outputs | Cross-modality synthesis, super-resolution, counterfactual scans |
+
+Need a workflow outside this starter list — such as `reconstruction` or `radiomics`? Add a new lowercase, path-safe `L1` folder directly. SMART tools treat custom tasks identically to built-in ones.
+
+## Sources (`L2`): Soft Ownership & Data Streams
+
+The `L2` `{source}` level is the heart of SMART collaboration. Think of `{source}` as **soft ownership**: it identifies the **task operator or data stream** that produced the files underneath it.
+
+<SourceOwnershipDiagram />
+
+<Aside type="tip" title="Source is the operator — never blame or uploader">
+
+`{source}` is **not** a blame tag and **not** whoever ran `git-med commit` or uploaded the files.
+
+For example, if Bob runs `nnunet` to generate tumor segmentations and uploads them to the repository, `L2` `{source}` is `nnunet`. Git commit metadata already records Bob as the uploader and committer.
+
+</Aside>
+
+Explore how `L2` `{source}` adapts across raw data streams, automated pipelines, and clinical review workflows:
+
+<Tabs>
+  <TabItem label="Data Streams (data/)">
+
+Under `data/`, `{source}` names the **data stream** using lowercase names with no spaces. SMART defines seven conventional data sources:
+
+| Source under `data/` | Role |
+| :--- | :--- |
+| `open` | De-identified view safe for external collaborators; default `git-med` authorization places private `data/*` behind approval while `data/open/` remains self-contained. |
+| `raw` | Primary clinical or research imaging acquisitions (`.nii.gz` for volumetric radiology; native formats for WSI/2D RGB; DICOM round-tripped via `git-med`). |
+| `atlas` | Anatomical reference templates and parcellation atlases (global or per-subject). |
+| `stimuli` | Behavioral, fMRI, or experimental stimulus files (global or per-subject). |
+| `coil` | MRI RF coil sensitivity maps and scanner calibration profiles. |
+| `kspace` | Raw frequency-domain MRI k-space acquisitions. |
+| `complex` | Complex-valued imaging reconstructions (magnitude/phase or real/imaginary). |
+
+<FileTree>
+
+- data/
+  - **open/** Self-contained de-identified view for external access
+    - _meta.json
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - t1ce/
+          - volume.nii.gz
+  - **raw/** Private clinical data (gated by approval in git-med)
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - t1ce/
+          - _meta.json
+          - t1ce.nii.gz
+  - **kspace/** Non-image acquisition stream
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - t1ce/
+          - raw_kspace.h5
+  - **atlas/** Shared anatomical reference
+    - mni152/
+      - t1_1mm.nii.gz
+
+</FileTree>
+
+See [Self-Contained `data/open/`](/git-med/smart/relations-and-metadata/#self-contained-dataopen) for how SMART prevents private metadata and NIfTI headers from leaking into `data/open/`.
+
+  </TabItem>
+  <TabItem label="Models & Annotators">
+
+Under derived tasks (`segmentation/`, `detection/`, `report/`, etc.), each independent model or annotator writes to its own `L2` `{source}` folder. Multiple models and readers can operate in parallel without ever overwriting each other or causing Git merge conflicts.
+
+<FileTree>
+
+- segmentation/
+  - **nnunet-v2/** Automated model stream
+    - _meta.json
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - tumor_mask.nii.gz
+  - **totalsegmentator-v2/** Second automated model stream
+    - _meta.json
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - organs_mask.nii.gz
+  - **rdr-01/** Opaque clinical reader ID
+    - _meta.json
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - tumor_mask.nii.gz
+  - **rdr-02/** Independent second reader
+    - _meta.json
+    - 550e8400-e29b-41d4-a716-446655440000/
+      - study-2026-01/
+        - tumor_mask.nii.gz
+
+</FileTree>
+
+<Aside type="note" title="Prefer opaque IDs in shared or blinded repositories">
+
+In multi-institution or blinded studies, SMART recommends **opaque `{source}` IDs** (such as `rdr-01` or `nnunet-v2`) rather than real clinician names. Exact naming conventions remain up to repository maintainers.
+
+</Aside>
+
+  </TabItem>
+  <TabItem label="Clinical Review Workflows">
+
+SMART maps clinical reading and review patterns directly onto `{source}` folders and Git history — without inventing a separate workflow database:
+
+- **Single clinician:** One physician owns one `{source}` (e.g., `segmentation/rdr-01/`).
+- **Independent second opinion:** A second physician writes to a separate `{source}` (e.g., `segmentation/rdr-02/`) so both interpretations coexist for inter-rater agreement or adjudication.
+- **Sequential review:** When a senior clinician reviews and updates an existing read, they create a **new commit on the older `{source}`** rather than multiplying folder copies.
+- **Branching as clinical approval:** In clinical repositories, work-in-progress (WIP) edits live on working branches. **Merging or pushing to `main` via a Pull Request (PR)** means the output is **reviewed and approved**.
+- **AI-assisted clinical editing (`"assisted_by"`):** If a clinician starts from an AI prediction and edits it under the clinician's own `{source}` (e.g., `segmentation/rdr-01/`), record the originating model in `_meta.json` using the optional `"assisted_by"` key:
+
+```json title="segmentation/rdr-01/_meta.json"
+{
+  "assisted_by": "nnunet-v2"
+}
+```
+
+You can place `"assisted_by"` at the `{source}` level if the whole folder is AI-assisted, or inside a deeper `{study}` `_meta.json` or file sidecar when only specific cases used AI assistance.
+
+  </TabItem>
+</Tabs>
+
+## Two Intentional Structural Exceptions
+
+SMART keeps the 6-level tree strict so loaders and validators stay simple, with **two explicit exceptions** tailored for real-world biomedical formats.
+
+### 1. Optional `<subject_uuid>` under `data/atlas` and `data/stimuli`
+
+Anatomical atlases (like MNI152) and experimental stimuli (like a shared fMRI checkerboard paradigm) frequently apply across an entire cohort rather than one patient. At the same time, personalized stimuli or subject-specific atlases do belong to a single subject.
+
+Under `data/atlas/` and `data/stimuli/`, the `L3` `<subject_uuid>` folder is therefore **optional** — global and per-subject assets can live cleanly side by side:
+
+<FileTree>
+
+- data/
+  - **atlas/**
+    - **mni152/** Global atlas (no subject UUID)
+      - t1_1mm.nii.gz
+      - brain_mask_1mm.nii.gz
+    - 550e8400-e29b-41d4-a716-446655440000/ Per-subject atlas (UUIDv4)
+      - study-2026-01/
+        - custom_atlas/
+          - parcellation.nii.gz
+  - **stimuli/**
+    - **nback-visual/** Global task stimuli (no subject UUID)
+      - paradigm_v1.json
+      - cues.mp4
+    - 550e8400-e29b-41d4-a716-446655440000/ Per-subject stimulus log (UUIDv4)
+      - study-2026-01/
+        - run-01/
+          - events.tsv
+
+</FileTree>
+
+<Aside type="caution" title="Global folder names must not match UUID syntax">
+
+Global folders directly under `data/atlas/` or `data/stimuli/` **MUST NOT match UUID syntax** (`8-4-4-4-12` hex format). Because subject folders always use UUIDv4, this rule lets parsers disambiguate global assets from per-subject assets unambiguously with zero extra metadata.
+
+</Aside>
+
+### 2. Atomic Directory-Backed Instances at `L6`
+
+Non-volumetric and multi-resolution formats — such as whole-slide pathology OME-Zarr (`slide_01.ome.zarr/`) — store a single logical image as a directory packed with nested pyramid levels and chunk files.
+
+SMART treats a directory-backed instance like `slide_01.ome.zarr/` as a **single atomic Level-6 instance node**, **exempt from the 6-level depth cap**:
+
+- SMART parsers treat the `.ome.zarr/` directory itself as `L6` and do **not** walk its internal chunks as extra SMART hierarchy levels.
+- Metadata and relation sidecars sit as **siblings outside the directory**, appended to the exact directory name (`slide_01.ome.zarr.meta.json`, `slide_01.ome.zarr.relations.json`).
+
+<FileTree>
+
+- data/
+  - raw/
+    - 550e8400-e29b-41d4-a716-446655440000/ L3 subject
+      - study-2026-01/ L4 study
+        - pathology-he/ L5 series
+          - **slide_01.ome.zarr/** Atomic L6 instance (exempt from depth cap)
+            - .zattrs Internal Zarr metadata
+            - .zgroup Internal Zarr group
+            - 0/ Internal resolution pyramid chunks
+              - 0/
+                - 0
+          - **slide_01.ome.zarr.meta.json** Sibling metadata sidecar
+          - **slide_01.ome.zarr.relations.json** Optional sibling relations sidecar
+
+</FileTree>
+
+## Files Can Live at `L3`, `L4`, `L5`, or `L6`
+
+Although raw imaging instances usually live at `L6`, SMART does not force every annotation down to `L6`. A whole-study tumor mask naturally sits at `L4` (`{study}`), and a bony mask reused across co-registered visits can sit at `L3` (`{subject_uuid}`).
+
+How SMART inherits JSON metadata down this tree — and automatically links files across levels `L3` through `L6` without boilerplate — is the focus of the next guide.
+
+## Where to Go Next
+
+<CardGrid>
+  <Card title="Metadata, Sidecars & Cross-Level Relations" icon="document">
+
+Learn how `_meta.json`, self-contained `data/open/`, implicit relation scoping, and explicit `.relations.json` work together. [Read the guide →](/git-med/smart/relations-and-metadata/)
+
+  </Card>
+  <Card title="Segmentation & Harmonization" icon="puzzle">
+
+See how SMART handles segmentation labels, `+1D` tensor planes, PL0 composites, and cross-dataset harmonization. [Read the guide →](/git-med/smart/segmentation-and-harmonization/)
+
+  </Card>
+  <Card title="Formats & DICOM" icon="open-book">
+
+Explore `.nii.gz` rules, non-volumetric modalities, DICOM SOP UIDs, and `git-med` companion workflows. [Read the guide →](/git-med/smart/formats-and-dicom/)
+
+  </Card>
+  <Card title="SMART v0.1.0-rc Specification" icon="setting">
+
+Need the exact normative rules for tooling and validators? [Jump to the specification →](/git-med/smart/specification/)
+
+  </Card>
+</CardGrid>

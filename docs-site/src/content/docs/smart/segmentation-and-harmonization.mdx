@@ -1,0 +1,320 @@
+---
+title: Segmentation Keys, +1D Planes & Harmonization
+description: Normative reference for SMART v0.1.0-rc segmentation_keys.json schemas, +1D trailing-axis tensor layouts, PL0 composite expressions, automatic git-med mix, and qharmonize label resolution.
+sidebar:
+  label: Segmentation & Harmonization
+  order: 5
+---
+
+import { Aside, Badge, Tabs, TabItem } from '@astrojs/starlight/components';
+import TensorPlanesDiagram from '../../../components/smart/TensorPlanesDiagram.astro';
+import HarmonizationMixDiagram from '../../../components/smart/HarmonizationMixDiagram.astro';
+
+<Badge text="SMART v0.1.0-rc" variant="note" /> <Badge text="Deep Reference" variant="tip" />
+
+SMART decouples **voxel label semantics** (`segmentation_keys.json`), **on-disk tensor layout** (the `+1D` trailing-axis rule), **derived composite regions** (PL0 boolean algebra), and **cross-cohort taxonomy alignment** (`git-med mix` + `.resolution.json`). Annotators, clinical viewers, and deep learning loaders read the exact same `.nii.gz` masks without rewriting voxels or duplicating binaries.
+
+---
+
+## 1. Segmentation Keys Schema
+
+Segmentation schemas live at the `segmentation/` task directory (Level 1):
+
+- **Single-schema dataset:** `segmentation/segmentation_keys.json`
+- **Multi-schema or mixed dataset:** `segmentation/segmentation_keys_<short_id>.json`, paired with an optional file sidecar `segmentation/segmentation_keys_<short_id>.json.relations.json` binding source subtrees or files to their schema.
+
+### Field Specification
+
+| Field | Required | Type | Normative Rules |
+| :--- | :--- | :--- | :--- |
+| `"type"` | **Yes** | `string` | MUST be `"deterministic"` or `"probabilistic"`. |
+| `"value"` | **Yes** | `object` | Maps integer string IDs (`"0"`, `"1"`, `"2"`, ...) to label names. **Spaces are forbidden** in label names; use `_` or `-` (e.g., `"white_matter"`, `"enhancing-tumor"`). |
+| `"layers"` | Conditional | `object` | Include **only** when two or more labels are not mutually exclusive (overlapping structures). Maps layer index strings (`"0"`, `"1"`, ...) to ordered arrays of integer class IDs. Non-zero class IDs MUST be unique across all layers. `0` (background) MAY appear in multiple layers or be omitted from a layer list. |
+| `"composite"` | No | `object` | Maps composite label names to PL0 boolean expression strings. Composite labels have **no stored voxel value** by definition. |
+| `"provenance"` | Merged cohorts | `string` | Canonical origin string `"repo_spec@branch#commit"` embedded inside `segmentation_keys_<short_id>.json` so filenames remain short, clean, and URL/OS-safe. |
+| `"ignore"` | No | `integer` | Optional voxel value reserved for unannotated/ignored regions (e.g., `255`). Never required. |
+| `"codes"` | No | `object` | Optional map from label name to standard ontology codes (e.g., SNOMED-CT, RadLex). Never required. |
+
+### Reference Schema Examples
+
+<Tabs>
+  <TabItem label="Single-Layer Deterministic">
+```json title="segmentation/segmentation_keys.json"
+{
+  "type": "deterministic",
+  "value": {
+    "0": "background",
+    "1": "gray_matter",
+    "2": "white_matter",
+    "3": "csf"
+  },
+  "ignore": 255,
+  "codes": {
+    "gray_matter": "SNOMED:389079005",
+    "white_matter": "SNOMED:389080008",
+    "csf": "RadLex:RID1385"
+  }
+}
+```
+  </TabItem>
+  <TabItem label="Multi-Layer + Composites">
+```json title="segmentation/segmentation_keys.json"
+{
+  "type": "deterministic",
+  "value": {
+    "0": "background",
+    "1": "necrotic_core",
+    "2": "enhancing_tumor",
+    "3": "peritumoral_edema",
+    "4": "white_matter"
+  },
+  "layers": {
+    "0": [1, 2, 3, 0],
+    "1": [4, 0]
+  },
+  "composite": {
+    "tumor_core": "1 or 2",
+    "whole_tumor": "tumor_core or 3",
+    "infiltrated_white_matter": "whole_tumor and 4",
+    "healthy_white_matter": "4 and not whole_tumor"
+  }
+}
+```
+  </TabItem>
+  <TabItem label="Probabilistic (Softmax)">
+```json title="segmentation/segmentation_keys.json"
+{
+  "type": "probabilistic",
+  "value": {
+    "0": "background",
+    "1": "tumor",
+    "2": "white_matter"
+  },
+  "layers": {
+    "0": [1, 0],
+    "1": [2, 0]
+  }
+}
+```
+  </TabItem>
+  <TabItem label="Probabilistic (Sigmoid FG)">
+```json title="segmentation/segmentation_keys.json"
+{
+  "type": "probabilistic",
+  "value": {
+    "0": "background",
+    "1": "tumor",
+    "2": "white_matter"
+  },
+  "layers": {
+    "0": [1],
+    "1": [2]
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+---
+
+## 2. Tensor Plane Layout (`+1D` Trailing-Axis Rule)
+
+Every SMART segmentation tensor follows one deterministic dimension rule driven strictly by `"type"` and `"layers"`:
+
+<TensorPlanesDiagram />
+
+| Mode | Schema Condition | 3D Shape (NIfTI) | 4D Shape (NIfTI) | Plane Ordering |
+| :--- | :--- | :--- | :--- | :--- |
+| **Single-layer deterministic** | `"type": "deterministic"`, no `"layers"` | `(X, Y, Z)` | `(X, Y, Z, T)` | **Native image dimension — NO extra axis.** |
+| **Multi-layer deterministic** | `"type": "deterministic"`, `"layers"` has `>= 2` layers | `(X, Y, Z, L)` (`dim[4] = L`) | `(X, Y, Z, T, L)` (`dim[5] = L`) | **1 plane per layer** on `axis = -1`, sorted by ascending numeric layer index (`0, 1, ..., L - 1`). |
+| **Probabilistic** | `"type": "probabilistic"` | `(X, Y, Z, P)` (`dim[4] = P`) | `(X, Y, Z, T, P)` (`dim[5] = P`) | **1 plane per label** on `axis = -1`, sorted by ascending layer index, then strictly following each layer's list order (or ascending integer `"value"` key order if `"layers"` is omitted). |
+
+### Background (`0`) Plane Behavior in Probabilistic Maps
+
+In `"probabilistic"` schemas, plane count `P` equals the sum of list lengths across `"layers"`:
+
+- **Explicit background per layer (softmax heads):** `"layers": {"0": [1, 0], "1": [2, 0]}` yields **4 planes** ordered `[1, 0 (layer 0), 2, 0 (layer 1)]`. Listing `0` in two layers intentionally allocates two separate planes because each layer defines an independent background probability (`p_layer0(0) = 1 - p(1)` and `p_layer1(0) = 1 - p(2)`).
+- **Omitted background (foreground-only sigmoid heads):** `"layers": {"0": [1], "1": [2]}` yields **2 planes** ordered `[1, 2]`, storing only foreground probabilities with zero wasted channels.
+
+### Why `axis = -1` Is a Win-Win for Clinical Viewers and PyTorch
+
+Appending planes to the trailing axis (`axis = -1`) satisfies both clinical imaging standards and deep learning memory layouts simultaneously:
+
+1. **Full NIfTI & Viewer Compatibility:** NIfTI-1 and NIfTI-2 hardwire spatial coordinates `(X, Y, Z)` to axes `0..2`, voxel spacing `pixdim[1..3]` to axes `0..2`, and the `qform`/`sform` coordinate transforms strictly to the first three axes. Placing planes on `dim[4]` (3D+1D) or `dim[5]` (4D+1D) keeps every volume natively loadable in 3D Slicer, ITK-SNAP, FSLeyes, and OHIF.
+2. **Zero-Copy Channel-First PyTorch Tensors:** NIfTI stores voxel arrays in **Fortran (column-major)** byte order (`X` fastest-varying, trailing axis `P` slowest-varying). A Fortran-contiguous `(X, Y, Z, P)` array on disk is **byte-for-byte identical** to a **C-contiguous (row-major) channel-first `(P, Z, Y, X)`** array in NumPy and PyTorch. Transposing via `arr.T` requires `O(1)` metadata manipulation and **zero memory copy**.
+
+```python
+import nibabel as nib
+import numpy as np
+import torch
+
+img = nib.load(
+    "segmentation/nnunet/550e8400-e29b-41d4-a716-446655440000/study-2026-01/t1ce/probs.nii.gz"
+)
+
+# NIfTI voxel buffer is Fortran-contiguous on disk: shape (X, Y, Z, P)
+arr = np.asanyarray(img.dataobj)
+assert arr.flags["F_CONTIGUOUS"]
+
+# Reversing axes yields a C-contiguous channel-first (P, Z, Y, X) view with zero copy
+chw = arr.T
+assert chw.flags["C_CONTIGUOUS"]
+assert np.shares_memory(arr, chw)
+
+tensor = torch.from_numpy(chw)  # O(1) view directly into the NIfTI buffer
+```
+
+---
+
+## 3. PL0 Composite Label Algebra
+
+The optional `"composite"` map defines clinically meaningful derived regions (for example, `whole_tumor` or `tumor_core`) without storing duplicate voxel masks. **Composite labels have no stored voxel value by definition**; readers compute them on demand from the atomic label planes.
+
+### Composite Naming Constraints
+
+Every key in `"composite"` MUST satisfy all four rules:
+
+1. **No spaces** — use `_` or `-` only.
+2. **Not purely numeric** — cannot consist solely of digits (`0-9`), preventing ambiguity with integer class IDs in `"value"`.
+3. **Not a reserved operator keyword** — MUST NOT be `not`, `and`, `xor`, or `or`.
+4. **Acyclic** — composite references MUST form a DAG; direct (`A -> A`) and indirect (`A -> B -> A`) cycles MUST be rejected during validation.
+
+### Formal PL0 Grammar (LL(1))
+
+```txt
+expr     := or_expr EOF
+or_expr  := xor_expr ( "or" xor_expr )*
+xor_expr := and_expr ( "xor" and_expr )*
+and_expr := not_expr ( "and" not_expr )*
+not_expr := "not" not_expr | atom
+atom     := INT | IDENT | "(" or_expr ")"
+
+INT      := [0-9]+                                ; MUST exist as a key in "value"
+IDENT    := [A-Za-z0-9_-]+                        ; MUST exist in "composite", non-numeric, non-keyword
+WS       := [ \t\r\n]+                            ; token delimiter, ignored between tokens
+```
+
+### Operator Precedence & Associativity
+
+| Precedence | Operator | Arity | Associativity | Boolean Meaning |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 (Highest) | `(...)` | Grouping | — | Sub-expression grouping |
+| 2 | `not` | Unary prefix | Right-associative | Logical negation (`not not 1` = `not (not 1)`) |
+| 3 | `and` | Binary | Left-associative | Logical conjunction (intersection) |
+| 4 | `xor` | Binary | Left-associative | Logical exclusive-OR (symmetric difference) |
+| 5 (Lowest) | `or` | Binary | Left-associative | Logical disjunction (union) |
+
+<Aside type="caution" title="Safe Parsing Requirement">
+  Implementations MUST parse PL0 with a dedicated LL(1) recursive-descent parser and enforce cycle detection (e.g., 3-color DFS or topological sort) over `"composite"` dependencies. Implementations **MUST NOT** pass PL0 expressions to `eval()` or any host-language expression evaluator.
+</Aside>
+
+### Evaluation Semantics
+
+- **Deterministic volumes:** Integer atom `k` residing in layer `layer(k)` evaluates across the full spatial volume to the boolean mask `plane[layer(k)] == k` (for single-layer schemas without `"layers"`, simply `vol == k`). Consequently, `not k` evaluates to `plane[layer(k)] != k` across the entire volume.
+- **Multi-class negation note:** On a layer containing `[1, 2, 3, 0]`, `not 1` selects every voxel equal to `0`, `2`, or `3` — **not** merely `0`. Combine with explicit foreground constraints when excluding a specific sub-region (e.g., `"4 and not whole_tumor"`).
+- **Probabilistic volumes:** Evaluate PL0 **after thresholding** each class probability plane into a boolean mask (default threshold `>= 0.5`, configurable per pipeline).
+
+---
+
+## 4. Dataset Mixing (`git-med mix`) & Harmonization (`qharmonize`)
+
+Combining heterogeneous clinical cohorts in SMART is split into two orthogonal phases: **lossless automatic mixing** ([`git-med mix`](/git-med/commands/mix/)) and **task-specific label resolution** (`qharmonize`).
+
+<HarmonizationMixDiagram />
+
+### Phase 1: 100% Automatic Mixing (`git-med mix`)
+
+Mixing requires **zero interactive human prompts** and performs **zero binary duplication** (raw `.nii.gz` objects are linked zero-copy across repositories). Every mixed file retains its exact origin provenance `"repo_spec@branch#commit"`.
+
+When two mixed cohorts carry different `segmentation_keys.json` schemas:
+
+1. `git-med mix` preserves each source schema verbatim under a collision-free filename at the `segmentation/` level: `segmentation/segmentation_keys_<short_id>.json`, where `<short_id>` is a short URL/OS-safe identifier (such as an 8-character hash prefix).
+2. The full `"provenance": "repo_spec@branch#commit"` string is stored **inside** the JSON file rather than in the filename.
+3. Each schema carries an exact-filename sidecar `segmentation/segmentation_keys_<short_id>.json.relations.json` binding the source subtrees or files that belong to it.
+
+<Tabs>
+  <TabItem label="segmentation_keys_a4f9c210.json">
+```json title="segmentation/segmentation_keys_a4f9c210.json"
+{
+  "provenance": "https://forge.qomra.io/neuro/glioma.git@main#9f4a21c8e7b0",
+  "type": "deterministic",
+  "value": {
+    "0": "background",
+    "1": "glioma"
+  }
+}
+```
+  </TabItem>
+  <TabItem label="segmentation_keys_7e3b109d.json">
+```json title="segmentation/segmentation_keys_7e3b109d.json"
+{
+  "provenance": "https://forge.qomra.io/neuro/metastasis.git@main#3b81d04f2a19",
+  "type": "deterministic",
+  "value": {
+    "0": "background",
+    "1": "metastasis"
+  }
+}
+```
+  </TabItem>
+  <TabItem label="Schema .relations.json">
+```json title="segmentation/segmentation_keys_a4f9c210.json.relations.json"
+{
+  "include": [
+    "segmentation/glioma_site/*"
+  ]
+}
+```
+  </TabItem>
+</Tabs>
+
+### Phase 2: Goal-Driven Harmonization (`.resolution.json`)
+
+How labels unify depends on the downstream clinical or ML objective. Rather than rewriting voxel files, `qharmonize` writes a flat `{"old_key": "new_key"}` mapping sidecar alongside each source schema: `segmentation/segmentation_keys_<short_id>.resolution.json`.
+
+Using the mixed `glioma` + `metastasis` cohort above, the exact same underlying `.nii.gz` files support multiple downstream goals simply by changing the tiny resolution sidecars:
+
+<Tabs>
+  <TabItem label="Goal A: Keep Both Tumor Subtypes">
+```json title="segmentation/segmentation_keys_a4f9c210.resolution.json"
+{
+  "background": "background",
+  "glioma": "glioma"
+}
+```
+
+```json title="segmentation/segmentation_keys_7e3b109d.resolution.json"
+{
+  "background": "background",
+  "metastasis": "metastasis"
+}
+```
+  </TabItem>
+  <TabItem label="Goal B: Collapse to Binary Anomaly">
+```json title="segmentation/segmentation_keys_a4f9c210.resolution.json"
+{
+  "background": "background",
+  "glioma": "anomaly"
+}
+```
+
+```json title="segmentation/segmentation_keys_7e3b109d.resolution.json"
+{
+  "background": "background",
+  "metastasis": "anomaly"
+}
+```
+  </TabItem>
+</Tabs>
+
+### Automatic Partial-Label Awareness
+
+Because every scan in a mixed cohort remains bound through `.relations.json` to both its original `segmentation_keys_<short_id>.json` and its `segmentation_keys_<short_id>.resolution.json`, training loaders automatically know the exact subset of unified classes annotated in every case:
+
+- Under **Goal A** (unified classes `{"background", "glioma", "metastasis"}`), resolving a scan from `glioma_site/*` immediately reveals that its source schema maps only to `{"background", "glioma"}` — `metastasis` was **not annotated** in that cohort.
+- Zero extra manual flags are required during `git-med mix`.
+- Downstream training pipelines and dataset maintainers independently decide how to treat unannotated classes during optimization (for example, marginal/ignore-unannotated partial-label loss versus closed-world supervision when classes are clinically mutually exclusive).
+
+<Aside type="tip" title="Related Reference">
+  See the [SMART v0.1.0-rc Formal Specification](/git-med/smart/specification/) for the consolidated grammar and normative checklist, and [Formats, DICOM Interop & git-med Workflows](/git-med/smart/formats-and-dicom/) for `.nii.gz` header rules and provenance UID handling.
+</Aside>

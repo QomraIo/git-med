@@ -30,13 +30,25 @@ export default defineConfig({
           items: [{ autogenerate: { directory: 'commands' } }],
         },
         {
+          label: 'SMART Standard (v0.1.0-rc)',
+          items: [
+            { label: 'Overview & Philosophy', slug: 'smart' },
+            { label: '5-Minute Quickstart', slug: 'smart/quickstart' },
+            { label: '6-Level Hierarchy & Sources', slug: 'smart/hierarchy' },
+            { label: 'Metadata, Sidecars & Relations', slug: 'smart/relations-and-metadata' },
+            { label: 'Segmentation & Harmonization', slug: 'smart/segmentation-and-harmonization' },
+            { label: 'Formats, DICOM & git-med', slug: 'smart/formats-and-dicom' },
+            { label: 'Formal Specification (v0.1.0-rc)', slug: 'smart/specification' },
+          ],
+        },
+        {
           label: 'Medical Imaging Data',
           items: [
             { label: 'DICOM Tag Rules', slug: 'dcm_tags_rules' },
           ],
         },
       ],
-      customCss: [],
+      customCss: ['./src/styles/smart.css'],
     }),
   ],
 });

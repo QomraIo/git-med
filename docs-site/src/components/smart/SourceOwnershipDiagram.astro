@@ -1,0 +1,629 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const {
+  caption = 'How SMART {source} models soft ownership: independent opinions live in separate folders, clinical reviews evolve on the same folder via Git, and AI execution folders stay distinct from the human uploader.',
+} = Astro.props;
+---
+
+<figure class="smart-diagram not-content">
+  <div class="sd-frame">
+    <svg
+      viewBox="0 0 920 392"
+      role="img"
+      aria-labelledby="so-title so-desc"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <title id="so-title">SMART Source Soft Ownership Patterns</title>
+      <desc id="so-desc">
+        Three-panel comparison illustrating SMART soft ownership: Panel A shows independent second opinions in separate rdr-01 and rdr-02 folders; Panel B shows clinical review across Commit 1 and Commit 2 on rdr-01 merged via PR to main as Approved; Panel C separates AI execution source nnunet from Git committer Bob.
+      </desc>
+
+      <defs>
+        <pattern id="so-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="1.5" cy="1.5" r="0.9" class="so-grid-dot" />
+        </pattern>
+        <marker id="so-arrow-teal" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="so-fill-teal" />
+        </marker>
+        <marker id="so-arrow-indigo" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="so-fill-indigo" />
+        </marker>
+        <marker id="so-arrow-emerald" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="so-fill-emerald" />
+        </marker>
+      </defs>
+
+      <!-- Canvas -->
+      <rect x="0" y="0" width="920" height="392" rx="10" class="so-canvas" />
+      <rect x="0" y="0" width="920" height="392" rx="10" fill="url(#so-grid)" />
+
+      <!-- Top Header Band -->
+      <text x="20" y="34" class="so-eyebrow">SOFT OWNERSHIP MODEL</text>
+      <text x="172" y="34" class="so-subtitle">
+        {'{source} identifies artifact origin — Git tracks commits, reviews, and uploaders'}
+      </text>
+
+      <!-- ================================================================ -->
+      <!-- PANEL A: Independent Second Opinion                              -->
+      <!-- ================================================================ -->
+      <g class="so-panel-a">
+        <rect x="20" y="52" width="282" height="320" rx="11" class="so-card" />
+        <rect x="20" y="52" width="282" height="3.5" rx="1.75" class="so-fill-teal" />
+
+        <rect x="34" y="68" width="64" height="19" rx="9.5" class="so-badge-teal" />
+        <text x="66" y="80.5" text-anchor="middle" class="so-badge-txt-teal">PANEL A</text>
+        <text x="34" y="106" class="so-card-title">Independent Second Opinion</text>
+        <line x1="34" y1="118" x2="288" y2="118" class="so-divider" />
+
+        <!-- Shared task parent -->
+        <rect x="98" y="130" width="126" height="26" rx="6" class="so-node-neutral" />
+        <text x="161" y="146.5" text-anchor="middle" class="so-mono-sm">segmentation/</text>
+
+        <!-- Fork paths -->
+        <path d="M 142 156 C 142 170, 93 166, 93 184" class="so-flow-teal" marker-end="url(#so-arrow-teal)" />
+        <path d="M 180 156 C 180 170, 229 166, 229 184" class="so-flow-indigo" marker-end="url(#so-arrow-indigo)" />
+
+        <!-- Left Source Card: rdr-01 -->
+        <rect x="34" y="188" width="118" height="98" rx="8" class="so-subcard-teal" />
+        <rect x="44" y="198" width="60" height="16" rx="4" class="so-badge-teal" />
+        <text x="74" y="209" text-anchor="middle" class="so-micro-teal">SOURCE 1</text>
+        <text x="44" y="232" class="so-mono-md so-txt-teal">rdr-01/</text>
+        <text x="44" y="250" class="so-mono-xs">…/mask.nii.gz</text>
+        <text x="44" y="272" class="so-meta">Reader A</text>
+
+        <!-- Coexistence divider -->
+        <circle cx="161" cy="237" r="10" class="so-coexist-dot" />
+        <text x="161" y="240.5" text-anchor="middle" class="so-coexist-txt">||</text>
+
+        <!-- Right Source Card: rdr-02 -->
+        <rect x="170" y="188" width="118" height="98" rx="8" class="so-subcard-indigo" />
+        <rect x="180" y="198" width="60" height="16" rx="4" class="so-badge-indigo" />
+        <text x="210" y="209" text-anchor="middle" class="so-micro-indigo">SOURCE 2</text>
+        <text x="180" y="232" class="so-mono-md so-txt-indigo">rdr-02/</text>
+        <text x="180" y="250" class="so-mono-xs">…/mask.nii.gz</text>
+        <text x="180" y="272" class="so-meta">Reader B</text>
+
+        <!-- Takeaway Footer -->
+        <rect x="34" y="302" width="254" height="54" rx="8" class="so-takeaway" />
+        <text x="46" y="323" class="so-takeaway-lead">{'Two separate {source} folders'}</text>
+        <text x="46" y="341" class="so-takeaway-sub">Both opinions coexist cleanly on main</text>
+      </g>
+
+      <!-- ================================================================ -->
+      <!-- PANEL B: Clinical Review                                         -->
+      <!-- ================================================================ -->
+      <g class="so-panel-b">
+        <rect x="319" y="52" width="282" height="320" rx="11" class="so-card" />
+        <rect x="319" y="52" width="282" height="3.5" rx="1.75" class="so-fill-emerald" />
+
+        <rect x="333" y="68" width="64" height="19" rx="9.5" class="so-badge-amber" />
+        <text x="365" y="80.5" text-anchor="middle" class="so-badge-txt-amber">PANEL B</text>
+        <text x="333" y="106" class="so-card-title">Clinical Review</text>
+        <line x1="333" y1="118" x2="587" y2="118" class="so-divider" />
+
+        <!-- Single shared source folder -->
+        <rect x="372" y="130" width="176" height="26" rx="6" class="so-node-amber" />
+        <text x="460" y="146.5" text-anchor="middle" class="so-mono-sm so-txt-amber">segmentation/rdr-01/</text>
+
+        <!-- Git Graph Stage -->
+        <rect x="333" y="168" width="254" height="122" rx="8" class="so-git-stage" />
+
+        <!-- Branch Labels -->
+        <text x="344" y="201" class="so-branch-amber">wip</text>
+        <text x="344" y="256" class="so-branch-emerald">main</text>
+
+        <!-- Main horizontal track -->
+        <line x1="378" y1="252" x2="574" y2="252" class="so-git-main" />
+        <circle cx="384" cy="252" r="4" class="so-git-base-dot" />
+
+        <!-- Fork from main to wip -->
+        <path d="M 384 252 C 384 218, 388 197, 404 197 L 474 197" class="so-git-wip" />
+
+        <!-- PR Merge arc from Commit 2 to main -->
+        <path
+          d="M 474 197 C 508 197, 514 252, 538 252"
+          class="so-flow-emerald"
+          marker-end="url(#so-arrow-emerald)"
+        />
+
+        <!-- Commit 1 -->
+        <circle cx="410" cy="197" r="6.5" class="so-commit-amber" />
+        <text x="410" y="183" text-anchor="middle" class="so-commit-lbl">Commit 1</text>
+        <text x="410" y="216" text-anchor="middle" class="so-commit-sub">draft</text>
+
+        <!-- Commit 2 -->
+        <circle cx="474" cy="197" r="6.5" class="so-commit-amber" />
+        <text x="474" y="183" text-anchor="middle" class="so-commit-lbl">Commit 2</text>
+        <text x="474" y="216" text-anchor="middle" class="so-commit-sub">revised</text>
+
+        <!-- PR Pill -->
+        <rect x="498" y="210" width="32" height="17" rx="8.5" class="so-pr-pill" />
+        <text x="514" y="221.5" text-anchor="middle" class="so-pr-txt">PR</text>
+
+        <!-- Approved Merge Commit on main -->
+        <circle cx="542" cy="252" r="10.5" class="so-pulse-emerald" />
+        <circle cx="542" cy="252" r="6.5" class="so-commit-emerald" />
+        <rect x="498" y="266" width="80" height="18" rx="9" class="so-badge-emerald" />
+        <text x="538" y="278" text-anchor="middle" class="so-micro-emerald">✓ Approved</text>
+
+        <!-- Takeaway Footer -->
+        <rect x="333" y="302" width="254" height="54" rx="8" class="so-takeaway" />
+        <text x="345" y="323" class="so-takeaway-lead">{'Same {source} across revisions'}</text>
+        <text x="345" y="341" class="so-takeaway-sub">WIP branch → PR → main = Approved</text>
+      </g>
+
+      <!-- ================================================================ -->
+      <!-- PANEL C: AI Execution vs. Uploader                               -->
+      <!-- ================================================================ -->
+      <g class="so-panel-c">
+        <rect x="618" y="52" width="282" height="320" rx="11" class="so-card" />
+        <rect x="618" y="52" width="282" height="3.5" rx="1.75" class="so-fill-indigo" />
+
+        <rect x="632" y="68" width="64" height="19" rx="9.5" class="so-badge-indigo" />
+        <text x="664" y="80.5" text-anchor="middle" class="so-badge-txt-indigo">PANEL C</text>
+        <text x="632" y="106" class="so-card-title">AI Execution vs. Uploader</text>
+        <line x1="632" y1="118" x2="886" y2="118" class="so-divider" />
+
+        <!-- Top Card: Model Execution Source -->
+        <rect x="632" y="130" width="254" height="68" rx="8" class="so-subcard-indigo" />
+        <!-- Crisp CPU / Model glyph -->
+        <g transform="translate(646, 150)">
+          <rect x="4" y="4" width="18" height="18" rx="3.5" class="so-icon-stroke-indigo" />
+          <rect x="9" y="9" width="8" height="8" rx="1.5" class="so-fill-indigo" />
+          <path d="M 9 1 V 4 M 17 1 V 4 M 9 22 V 25 M 17 22 V 25 M 1 9 H 4 M 1 17 H 4 M 22 9 H 25 M 22 17 H 25" class="so-icon-stroke-indigo" />
+        </g>
+        <text x="684" y="149" class="so-micro-indigo">{'SMART {SOURCE} FOLDER'}</text>
+        <text x="684" y="168" class="so-mono-md so-txt-indigo">segmentation/nnunet/</text>
+        <text x="684" y="185" class="so-meta">Artifact producer: nnU-Net v2</text>
+
+        <!-- Attribution Connector -->
+        <line x1="759" y1="198" x2="759" y2="220" class="so-flow-indigo" marker-end="url(#so-arrow-indigo)" />
+        <rect x="770" y="201" width="90" height="16" rx="4" class="so-pill-mini" />
+        <text x="815" y="212" text-anchor="middle" class="so-micro-muted">uploaded via Git</text>
+
+        <!-- Bottom Card: Human Git Uploader -->
+        <rect x="632" y="224" width="254" height="66" rx="8" class="so-subcard-neutral" />
+        <!-- Crisp User glyph -->
+        <g transform="translate(646, 244)">
+          <circle cx="13" cy="8" r="4.5" class="so-icon-stroke-teal" />
+          <path d="M 5 22 C 5 17.5, 8.5 15, 13 15 C 17.5 15, 21 17.5, 21 22" class="so-icon-stroke-teal" />
+        </g>
+        <text x="684" y="243" class="so-micro-teal">GIT COMMITTER / UPLOADER</text>
+        <text x="684" y="261" class="so-mono-sm">{'Bob <bob@hospital.org>'}</text>
+        <text x="684" y="278" class="so-meta">Tracked in Git log, not path</text>
+
+        <!-- Takeaway Footer -->
+        <rect x="632" y="302" width="254" height="54" rx="8" class="so-takeaway" />
+        <text x="644" y="323" class="so-takeaway-lead">{'{source} = model, not uploader'}</text>
+        <text x="644" y="341" class="so-takeaway-sub">Never name AI folders after Bob</text>
+      </g>
+    </svg>
+  </div>
+  {caption && <figcaption class="sd-caption">{caption}</figcaption>}
+</figure>
+
+<style>
+  .smart-diagram {
+    --sd-canvas: var(--sl-color-bg-nav, #181b22);
+    --sd-surface: var(--sl-color-bg, #111318);
+    --sd-border: var(--sl-color-gray-5, #334155);
+    --sd-line: var(--sl-color-gray-4, #64748b);
+    --sd-text: var(--sl-color-white, #f1f5f9);
+    --sd-text-secondary: var(--sl-color-gray-2, #cbd5e1);
+    --sd-text-muted: var(--sl-color-gray-3, #94a3b8);
+    --sd-grid: rgba(148, 163, 184, 0.14);
+
+    --sd-teal: #14b8a6;
+    --sd-teal-text: #5eead4;
+    --sd-teal-bg: rgba(20, 184, 166, 0.12);
+    --sd-teal-border: rgba(20, 184, 166, 0.45);
+
+    --sd-indigo: #6366f1;
+    --sd-indigo-text: #a5b4fc;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.13);
+    --sd-indigo-border: rgba(99, 102, 241, 0.45);
+
+    --sd-amber: #f59e0b;
+    --sd-amber-text: #fcd34d;
+    --sd-amber-bg: rgba(245, 158, 11, 0.12);
+    --sd-amber-border: rgba(245, 158, 11, 0.45);
+
+    --sd-emerald: #10b981;
+    --sd-emerald-text: #6ee7b7;
+    --sd-emerald-bg: rgba(16, 185, 129, 0.13);
+    --sd-emerald-border: rgba(16, 185, 129, 0.45);
+
+    margin: 1.75rem 0;
+  }
+
+  :global([data-theme='light']) .smart-diagram {
+    --sd-grid: rgba(100, 116, 139, 0.16);
+    --sd-teal: #0d9488;
+    --sd-teal-text: #0f766e;
+    --sd-teal-bg: rgba(20, 184, 166, 0.08);
+    --sd-teal-border: rgba(13, 148, 136, 0.42);
+    --sd-indigo: #4f46e5;
+    --sd-indigo-text: #4338ca;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.08);
+    --sd-indigo-border: rgba(79, 70, 229, 0.4);
+    --sd-amber: #d97706;
+    --sd-amber-text: #b45309;
+    --sd-amber-bg: rgba(245, 158, 11, 0.09);
+    --sd-amber-border: rgba(217, 119, 6, 0.42);
+    --sd-emerald: #059669;
+    --sd-emerald-text: #047857;
+    --sd-emerald-bg: rgba(16, 185, 129, 0.09);
+    --sd-emerald-border: rgba(5, 150, 105, 0.42);
+  }
+
+  .sd-frame {
+    border: 1px solid var(--sd-border);
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--sd-canvas);
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: var(--sl-font, system-ui, -apple-system, sans-serif);
+  }
+
+  .so-canvas {
+    fill: var(--sd-canvas);
+  }
+
+  .so-grid-dot {
+    fill: var(--sd-grid);
+  }
+
+  .so-eyebrow {
+    fill: var(--sd-teal-text);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+  }
+
+  .so-subtitle {
+    fill: var(--sd-text-muted);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .so-card {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1.15;
+  }
+
+  .so-card-title {
+    fill: var(--sd-text);
+    font-size: 13.5px;
+    font-weight: 700;
+  }
+
+  .so-divider {
+    stroke: var(--sd-border);
+    stroke-width: 1;
+    opacity: 0.85;
+  }
+
+  .so-fill-teal { fill: var(--sd-teal); }
+  .so-fill-indigo { fill: var(--sd-indigo); }
+  .so-fill-emerald { fill: var(--sd-emerald); }
+
+  .so-txt-teal { fill: var(--sd-teal-text); }
+  .so-txt-indigo { fill: var(--sd-indigo-text); }
+  .so-txt-amber { fill: var(--sd-amber-text); }
+
+  .so-badge-teal {
+    fill: var(--sd-teal-bg);
+    stroke: var(--sd-teal-border);
+    stroke-width: 1;
+  }
+
+  .so-badge-txt-teal,
+  .so-micro-teal {
+    fill: var(--sd-teal-text);
+    font-size: 8.8px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+  }
+
+  .so-badge-indigo {
+    fill: var(--sd-indigo-bg);
+    stroke: var(--sd-indigo-border);
+    stroke-width: 1;
+  }
+
+  .so-badge-txt-indigo,
+  .so-micro-indigo {
+    fill: var(--sd-indigo-text);
+    font-size: 8.8px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+  }
+
+  .so-badge-amber {
+    fill: var(--sd-amber-bg);
+    stroke: var(--sd-amber-border);
+    stroke-width: 1;
+  }
+
+  .so-badge-txt-amber {
+    fill: var(--sd-amber-text);
+    font-size: 8.8px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+  }
+
+  .so-badge-emerald {
+    fill: var(--sd-emerald-bg);
+    stroke: var(--sd-emerald-border);
+    stroke-width: 1;
+  }
+
+  .so-micro-emerald {
+    fill: var(--sd-emerald-text);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+
+  .so-micro-muted {
+    fill: var(--sd-text-muted);
+    font-size: 8.8px;
+    font-weight: 600;
+  }
+
+  .so-node-neutral {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .so-node-amber {
+    fill: var(--sd-amber-bg);
+    stroke: var(--sd-amber-border);
+    stroke-width: 1;
+  }
+
+  .so-subcard-teal {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-teal-border);
+    stroke-width: 1.15;
+  }
+
+  .so-subcard-indigo {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-indigo-border);
+    stroke-width: 1.15;
+  }
+
+  .so-subcard-neutral {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1.15;
+  }
+
+  .so-mono-md {
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .so-mono-sm {
+    fill: var(--sd-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+
+  .so-mono-xs {
+    fill: var(--sd-text-secondary);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.8px;
+  }
+
+  .so-meta {
+    fill: var(--sd-text-muted);
+    font-size: 9.8px;
+  }
+
+  .so-coexist-dot {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .so-coexist-txt {
+    fill: var(--sd-text-muted);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .so-flow-teal {
+    fill: none;
+    stroke: var(--sd-teal);
+    stroke-width: 1.5;
+    stroke-dasharray: 4 4;
+    animation: so-flow 1.8s linear infinite;
+  }
+
+  .so-flow-indigo {
+    fill: none;
+    stroke: var(--sd-indigo);
+    stroke-width: 1.5;
+    stroke-dasharray: 4 4;
+    animation: so-flow 1.8s linear infinite;
+  }
+
+  .so-flow-emerald {
+    fill: none;
+    stroke: var(--sd-emerald);
+    stroke-width: 1.7;
+    stroke-dasharray: 4 4;
+    animation: so-flow 1.8s linear infinite;
+  }
+
+  .so-git-stage {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .so-branch-amber {
+    fill: var(--sd-amber-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .so-branch-emerald {
+    fill: var(--sd-emerald-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .so-git-main {
+    stroke: var(--sd-emerald);
+    stroke-width: 1.8;
+    opacity: 0.7;
+  }
+
+  .so-git-base-dot {
+    fill: var(--sd-surface);
+    stroke: var(--sd-emerald);
+    stroke-width: 1.6;
+  }
+
+  .so-git-wip {
+    fill: none;
+    stroke: var(--sd-amber);
+    stroke-width: 1.6;
+  }
+
+  .so-commit-amber {
+    fill: var(--sd-surface);
+    stroke: var(--sd-amber);
+    stroke-width: 2.2;
+  }
+
+  .so-commit-emerald {
+    fill: var(--sd-emerald);
+    stroke: var(--sd-surface);
+    stroke-width: 2;
+  }
+
+  .so-pulse-emerald {
+    fill: var(--sd-emerald);
+    opacity: 0.25;
+    animation: so-pulse 2.6s ease-in-out infinite;
+  }
+
+  .so-commit-lbl {
+    fill: var(--sd-text);
+    font-size: 9.5px;
+    font-weight: 600;
+  }
+
+  .so-commit-sub {
+    fill: var(--sd-text-muted);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 8.8px;
+  }
+
+  .so-pr-pill {
+    fill: var(--sd-surface);
+    stroke: var(--sd-emerald-border);
+    stroke-width: 1;
+  }
+
+  .so-pr-txt {
+    fill: var(--sd-emerald-text);
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+  }
+
+  .so-icon-stroke-indigo {
+    fill: none;
+    stroke: var(--sd-indigo);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .so-icon-stroke-teal {
+    fill: none;
+    stroke: var(--sd-teal);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .so-pill-mini {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .so-takeaway {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .so-takeaway-lead {
+    fill: var(--sd-text);
+    font-size: 10.8px;
+    font-weight: 600;
+  }
+
+  .so-takeaway-sub {
+    fill: var(--sd-text-muted);
+    font-size: 10px;
+  }
+
+  .sd-caption {
+    margin: 0.65rem 0 0;
+    padding: 0 0.25rem;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: var(--sd-text-muted);
+  }
+
+  @keyframes so-flow {
+    from {
+      stroke-dashoffset: 16;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes so-pulse {
+    0%,
+    100% {
+      opacity: 0.16;
+    }
+    50% {
+      opacity: 0.45;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .so-flow-teal,
+    .so-flow-indigo,
+    .so-flow-emerald,
+    .so-pulse-emerald {
+      animation: none;
+    }
+  }
+</style>

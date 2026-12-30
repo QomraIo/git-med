@@ -1,0 +1,524 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const {
+  caption = 'Provenance-tracked harmonization via git-med mix / qharmonize: two independent SMART repositories resolve automatically into goal-dependent .resolution.json views without rewriting a single NIfTI mask.',
+} = Astro.props;
+---
+
+<figure class="smart-diagram not-content">
+  <div class="sd-frame">
+    <svg
+      viewBox="0 0 920 404"
+      role="img"
+      aria-labelledby="hm-title hm-desc"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <title id="hm-title">SMART Harmonization Pipeline with git-med mix and qharmonize</title>
+      <desc id="hm-desc">
+        Pipeline diagram showing glioma_repo with segmentation_keys_a1.json and met_repo with segmentation_keys_b2.json, each carrying repo@branch#commit provenance, flowing into git-med mix and qharmonize to emit two goal-dependent .resolution.json outputs: Goal A with two classes (glioma and metastasis) and Goal B with one unified class (anomaly).
+      </desc>
+
+      <defs>
+        <pattern id="hm-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="1.5" cy="1.5" r="0.9" class="hm-grid-dot" />
+        </pattern>
+        <marker id="hm-arrow-teal" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="hm-fill-teal" />
+        </marker>
+        <marker id="hm-arrow-amber" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="hm-fill-amber" />
+        </marker>
+        <marker id="hm-arrow-indigo" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="hm-fill-indigo" />
+        </marker>
+        <marker id="hm-arrow-emerald" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="hm-fill-emerald" />
+        </marker>
+      </defs>
+
+      <!-- Canvas -->
+      <rect x="0" y="0" width="920" height="404" rx="10" class="hm-canvas" />
+      <rect x="0" y="0" width="920" height="404" rx="10" fill="url(#hm-grid)" />
+
+      <!-- Column Eyebrows -->
+      <text x="20" y="28" class="hm-eyebrow-muted">INDEPENDENT SMART REPOSITORIES</text>
+      <text x="366" y="28" class="hm-eyebrow-indigo">AUTOMATIC HARMONIZATION</text>
+      <text x="634" y="28" class="hm-eyebrow-emerald">GOAL-DEPENDENT RESOLUTIONS</text>
+
+      <!-- ================================================================ -->
+      <!-- LEFT COLUMN: glioma_repo + met_repo                              -->
+      <!-- ================================================================ -->
+      <!-- Dataset A: glioma_repo -->
+      <g class="hm-repo-a">
+        <rect x="20" y="44" width="282" height="146" rx="11" class="hm-card" />
+        <rect x="20" y="44" width="282" height="3.5" rx="1.75" class="hm-fill-teal" />
+
+        <text x="34" y="70" class="hm-mono-head hm-txt-teal">glioma_repo</text>
+        <rect x="230" y="56" width="58" height="18" rx="9" class="hm-badge-teal" />
+        <text x="259" y="68" text-anchor="middle" class="hm-micro-teal">REPO A</text>
+
+        <rect x="34" y="82" width="254" height="24" rx="5" class="hm-file-pill" />
+        <text x="44" y="97.5" class="hm-mono-xs">segmentation_keys_a1.json</text>
+
+        <rect x="34" y="114" width="254" height="26" rx="5" class="hm-prov-teal" />
+        <text x="44" y="130.5" class="hm-mono-prov">
+          {'provenance: "glioma_repo@main#a1f4"'}
+        </text>
+
+        <circle cx="42" cy="166" r="3.5" class="hm-fill-teal" />
+        <text x="52" y="169.5" class="hm-mono-xs">1 → glioma</text>
+        <text x="286" y="169.5" text-anchor="end" class="hm-meta">local key space</text>
+
+        <circle cx="302" cy="117" r="3.2" class="hm-port-teal" />
+      </g>
+
+      <!-- Canonical Provenance Schema Pill -->
+      <g class="hm-schema">
+        <rect x="36" y="199" width="250" height="24" rx="12" class="hm-schema-pill" />
+        <text x="161" y="214.5" text-anchor="middle" class="hm-mono-schema">
+          {'"provenance": "repo@branch#commit"'}
+        </text>
+      </g>
+
+      <!-- Dataset B: met_repo -->
+      <g class="hm-repo-b">
+        <rect x="20" y="232" width="282" height="146" rx="11" class="hm-card" />
+        <rect x="20" y="232" width="282" height="3.5" rx="1.75" class="hm-fill-amber" />
+
+        <text x="34" y="258" class="hm-mono-head hm-txt-amber">met_repo</text>
+        <rect x="230" y="244" width="58" height="18" rx="9" class="hm-badge-amber" />
+        <text x="259" y="256" text-anchor="middle" class="hm-micro-amber">REPO B</text>
+
+        <rect x="34" y="270" width="254" height="24" rx="5" class="hm-file-pill" />
+        <text x="44" y="285.5" class="hm-mono-xs">segmentation_keys_b2.json</text>
+
+        <rect x="34" y="302" width="254" height="26" rx="5" class="hm-prov-amber" />
+        <text x="44" y="318.5" class="hm-mono-prov">
+          {'provenance: "met_repo@main#b2c8"'}
+        </text>
+
+        <circle cx="42" cy="354" r="3.5" class="hm-fill-amber" />
+        <text x="52" y="357.5" class="hm-mono-xs">1 → metastasis</text>
+        <text x="286" y="357.5" text-anchor="end" class="hm-meta">local key space</text>
+
+        <circle cx="302" cy="305" r="3.2" class="hm-port-amber" />
+      </g>
+
+      <!-- ================================================================ -->
+      <!-- FLOW: REPOS -> GIT-MED MIX ENGINE                                -->
+      <!-- ================================================================ -->
+      <path d="M 305 117 C 336 117, 332 178, 362 178" class="hm-flow-teal" marker-end="url(#hm-arrow-teal)" />
+      <path d="M 305 305 C 336 305, 332 246, 362 246" class="hm-flow-amber" marker-end="url(#hm-arrow-amber)" />
+
+      <!-- ================================================================ -->
+      <!-- CENTER COLUMN: git-med mix / qharmonize                          -->
+      <!-- ================================================================ -->
+      <g class="hm-engine">
+        <rect x="366" y="92" width="204" height="240" rx="12" class="hm-card-engine" />
+        <rect x="366" y="92" width="204" height="3.5" rx="1.75" class="hm-fill-indigo" />
+
+        <!-- Pulse status indicator -->
+        <circle cx="386" cy="117" r="5" class="hm-pulse-indigo" />
+        <circle cx="386" cy="117" r="2.8" class="hm-fill-indigo" />
+        <text x="398" y="121" class="hm-mono-cmd">$ git-med mix</text>
+
+        <rect x="382" y="134" width="172" height="24" rx="6" class="hm-badge-indigo" />
+        <text x="468" y="149.5" text-anchor="middle" class="hm-mono-xs hm-txt-indigo">engine: qharmonize</text>
+
+        <line x1="382" y1="170" x2="554" y2="170" class="hm-divider" />
+
+        <!-- Pipeline steps -->
+        <rect x="382" y="182" width="172" height="36" rx="7" class="hm-step" />
+        <text x="394" y="198" class="hm-step-num">01</text>
+        <text x="414" y="198" class="hm-step-txt">Verify key provenance</text>
+        <text x="414" y="211" class="hm-step-sub">pin exact commit SHA</text>
+
+        <rect x="382" y="228" width="172" height="36" rx="7" class="hm-step" />
+        <text x="394" y="244" class="hm-step-num">02</text>
+        <text x="414" y="244" class="hm-step-txt">Align to target goal</text>
+        <text x="414" y="257" class="hm-step-sub">ontology reconciliation</text>
+
+        <rect x="382" y="274" width="172" height="42" rx="7" class="hm-step-accent" />
+        <text x="394" y="291" class="hm-step-num">03</text>
+        <text x="414" y="291" class="hm-step-txt">Emit .resolution.json</text>
+        <text x="414" y="306" class="hm-step-sub">zero mask duplication</text>
+
+        <circle cx="570" cy="178" r="3.2" class="hm-port-indigo" />
+        <circle cx="570" cy="246" r="3.2" class="hm-port-emerald" />
+      </g>
+
+      <!-- ================================================================ -->
+      <!-- FLOW: ENGINE -> GOAL-DEPENDENT OUTPUTS                           -->
+      <!-- ================================================================ -->
+      <path d="M 573 178 C 604 178, 600 117, 630 117" class="hm-flow-indigo" marker-end="url(#hm-arrow-indigo)" />
+      <path d="M 573 246 C 604 246, 600 305, 630 305" class="hm-flow-emerald" marker-end="url(#hm-arrow-emerald)" />
+
+      <!-- ================================================================ -->
+      <!-- RIGHT COLUMN: Goal A (2 Classes) vs Goal B (1 Unified Class)     -->
+      <!-- ================================================================ -->
+      <!-- Goal A -->
+      <g class="hm-goal-a">
+        <rect x="634" y="44" width="266" height="146" rx="11" class="hm-card-indigo" />
+        <rect x="634" y="44" width="266" height="3.5" rx="1.75" class="hm-fill-indigo" />
+
+        <text x="648" y="69" class="hm-goal-title">Goal A</text>
+        <rect x="802" y="56" width="84" height="18" rx="9" class="hm-badge-indigo" />
+        <text x="844" y="68" text-anchor="middle" class="hm-micro-indigo">2 CLASSES</text>
+
+        <rect x="648" y="81" width="238" height="23" rx="5" class="hm-file-pill" />
+        <text x="658" y="96" class="hm-mono-xs hm-txt-indigo">subtypes.resolution.json</text>
+
+        <!-- Class 1 -->
+        <rect x="648" y="112" width="114" height="40" rx="6" class="hm-class-teal" />
+        <text x="658" y="128" class="hm-mono-xs hm-txt-teal">1 → glioma</text>
+        <text x="658" y="143" class="hm-meta-xs">from a1</text>
+
+        <!-- Class 2 -->
+        <rect x="772" y="112" width="114" height="40" rx="6" class="hm-class-amber" />
+        <text x="782" y="128" class="hm-mono-xs hm-txt-amber">2 → metastasis</text>
+        <text x="782" y="143" class="hm-meta-xs">from b2</text>
+
+        <text x="648" y="174" class="hm-meta">Preserves fine-grained tumor subtypes</text>
+      </g>
+
+      <!-- Goal B -->
+      <g class="hm-goal-b">
+        <rect x="634" y="232" width="266" height="146" rx="11" class="hm-card-emerald" />
+        <rect x="634" y="232" width="266" height="3.5" rx="1.75" class="hm-fill-emerald" />
+
+        <text x="648" y="257" class="hm-goal-title">Goal B</text>
+        <rect x="776" y="244" width="110" height="18" rx="9" class="hm-badge-emerald" />
+        <text x="831" y="256" text-anchor="middle" class="hm-micro-emerald">1 UNIFIED CLASS</text>
+
+        <rect x="648" y="269" width="238" height="23" rx="5" class="hm-file-pill" />
+        <text x="658" y="284" class="hm-mono-xs hm-txt-emerald">screening.resolution.json</text>
+
+        <!-- Unified Class -->
+        <rect x="648" y="300" width="238" height="44" rx="6" class="hm-class-emerald" />
+        <text x="660" y="318" class="hm-mono-sm hm-txt-emerald">1 → anomaly</text>
+        <text x="660" y="334" class="hm-meta-xs">merges glioma (a1) + metastasis (b2)</text>
+
+        <text x="648" y="364" class="hm-meta">Same repositories · zero NIfTI rewrites</text>
+      </g>
+    </svg>
+  </div>
+  {caption && <figcaption class="sd-caption">{caption}</figcaption>}
+</figure>
+
+<style>
+  .smart-diagram {
+    --sd-canvas: var(--sl-color-bg-nav, #181b22);
+    --sd-surface: var(--sl-color-bg, #111318);
+    --sd-border: var(--sl-color-gray-5, #334155);
+    --sd-line: var(--sl-color-gray-4, #64748b);
+    --sd-text: var(--sl-color-white, #f1f5f9);
+    --sd-text-secondary: var(--sl-color-gray-2, #cbd5e1);
+    --sd-text-muted: var(--sl-color-gray-3, #94a3b8);
+    --sd-grid: rgba(148, 163, 184, 0.14);
+
+    --sd-teal: #14b8a6;
+    --sd-teal-text: #5eead4;
+    --sd-teal-bg: rgba(20, 184, 166, 0.12);
+    --sd-teal-border: rgba(20, 184, 166, 0.45);
+
+    --sd-indigo: #6366f1;
+    --sd-indigo-text: #a5b4fc;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.13);
+    --sd-indigo-border: rgba(99, 102, 241, 0.48);
+
+    --sd-amber: #f59e0b;
+    --sd-amber-text: #fcd34d;
+    --sd-amber-bg: rgba(245, 158, 11, 0.12);
+    --sd-amber-border: rgba(245, 158, 11, 0.45);
+
+    --sd-emerald: #10b981;
+    --sd-emerald-text: #6ee7b7;
+    --sd-emerald-bg: rgba(16, 185, 129, 0.13);
+    --sd-emerald-border: rgba(16, 185, 129, 0.48);
+
+    margin: 1.75rem 0;
+  }
+
+  :global([data-theme='light']) .smart-diagram {
+    --sd-grid: rgba(100, 116, 139, 0.16);
+    --sd-teal: #0d9488;
+    --sd-teal-text: #0f766e;
+    --sd-teal-bg: rgba(20, 184, 166, 0.08);
+    --sd-teal-border: rgba(13, 148, 136, 0.42);
+    --sd-indigo: #4f46e5;
+    --sd-indigo-text: #4338ca;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.08);
+    --sd-indigo-border: rgba(79, 70, 229, 0.42);
+    --sd-amber: #d97706;
+    --sd-amber-text: #b45309;
+    --sd-amber-bg: rgba(245, 158, 11, 0.09);
+    --sd-amber-border: rgba(217, 119, 6, 0.42);
+    --sd-emerald: #059669;
+    --sd-emerald-text: #047857;
+    --sd-emerald-bg: rgba(16, 185, 129, 0.09);
+    --sd-emerald-border: rgba(5, 150, 105, 0.42);
+  }
+
+  .sd-frame {
+    border: 1px solid var(--sd-border);
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--sd-canvas);
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: var(--sl-font, system-ui, -apple-system, sans-serif);
+  }
+
+  .hm-canvas { fill: var(--sd-canvas); }
+  .hm-grid-dot { fill: var(--sd-grid); }
+
+  .hm-eyebrow-muted { fill: var(--sd-text-muted); font-size: 9.6px; font-weight: 700; letter-spacing: 0.09em; }
+  .hm-eyebrow-indigo { fill: var(--sd-indigo-text); font-size: 9.6px; font-weight: 700; letter-spacing: 0.09em; }
+  .hm-eyebrow-emerald { fill: var(--sd-emerald-text); font-size: 9.6px; font-weight: 700; letter-spacing: 0.09em; }
+
+  .hm-card { fill: var(--sd-surface); stroke: var(--sd-border); stroke-width: 1.15; }
+  .hm-card-engine { fill: var(--sd-surface); stroke: var(--sd-indigo); stroke-width: 1.45; }
+  .hm-card-indigo { fill: var(--sd-surface); stroke: var(--sd-indigo-border); stroke-width: 1.3; }
+  .hm-card-emerald { fill: var(--sd-surface); stroke: var(--sd-emerald-border); stroke-width: 1.3; }
+
+  .hm-fill-teal { fill: var(--sd-teal); }
+  .hm-fill-amber { fill: var(--sd-amber); }
+  .hm-fill-indigo { fill: var(--sd-indigo); }
+  .hm-fill-emerald { fill: var(--sd-emerald); }
+
+  .hm-txt-teal { fill: var(--sd-teal-text); }
+  .hm-txt-amber { fill: var(--sd-amber-text); }
+  .hm-txt-indigo { fill: var(--sd-indigo-text); }
+  .hm-txt-emerald { fill: var(--sd-emerald-text); }
+
+  .hm-badge-teal { fill: var(--sd-teal-bg); stroke: var(--sd-teal-border); stroke-width: 1; }
+  .hm-badge-amber { fill: var(--sd-amber-bg); stroke: var(--sd-amber-border); stroke-width: 1; }
+  .hm-badge-indigo { fill: var(--sd-indigo-bg); stroke: var(--sd-indigo-border); stroke-width: 1; }
+  .hm-badge-emerald { fill: var(--sd-emerald-bg); stroke: var(--sd-emerald-border); stroke-width: 1; }
+
+  .hm-micro-teal { fill: var(--sd-teal-text); font-size: 8.6px; font-weight: 700; letter-spacing: 0.07em; }
+  .hm-micro-amber { fill: var(--sd-amber-text); font-size: 8.6px; font-weight: 700; letter-spacing: 0.07em; }
+  .hm-micro-indigo { fill: var(--sd-indigo-text); font-size: 8.6px; font-weight: 700; letter-spacing: 0.07em; }
+  .hm-micro-emerald { fill: var(--sd-emerald-text); font-size: 8.6px; font-weight: 700; letter-spacing: 0.07em; }
+
+  .hm-mono-head {
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+
+  .hm-mono-cmd {
+    fill: var(--sd-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+
+  .hm-mono-sm {
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .hm-mono-xs {
+    fill: var(--sd-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10px;
+    font-weight: 500;
+  }
+
+  .hm-mono-prov {
+    fill: var(--sd-text-secondary);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.2px;
+    font-weight: 500;
+  }
+
+  .hm-mono-schema {
+    fill: var(--sd-text-secondary);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.6px;
+    font-weight: 600;
+  }
+
+  .hm-goal-title {
+    fill: var(--sd-text);
+    font-size: 13.5px;
+    font-weight: 700;
+  }
+
+  .hm-file-pill {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .hm-prov-teal {
+    fill: var(--sd-teal-bg);
+    stroke: var(--sd-teal-border);
+    stroke-width: 1;
+  }
+
+  .hm-prov-amber {
+    fill: var(--sd-amber-bg);
+    stroke: var(--sd-amber-border);
+    stroke-width: 1;
+  }
+
+  .hm-schema-pill {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+  }
+
+  .hm-divider {
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .hm-step {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .hm-step-accent {
+    fill: var(--sd-indigo-bg);
+    stroke: var(--sd-indigo-border);
+    stroke-width: 1;
+  }
+
+  .hm-step-num {
+    fill: var(--sd-indigo-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .hm-step-txt {
+    fill: var(--sd-text);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .hm-step-sub {
+    fill: var(--sd-text-muted);
+    font-size: 8.8px;
+  }
+
+  .hm-class-teal {
+    fill: var(--sd-teal-bg);
+    stroke: var(--sd-teal-border);
+    stroke-width: 1;
+  }
+
+  .hm-class-amber {
+    fill: var(--sd-amber-bg);
+    stroke: var(--sd-amber-border);
+    stroke-width: 1;
+  }
+
+  .hm-class-emerald {
+    fill: var(--sd-emerald-bg);
+    stroke: var(--sd-emerald-border);
+    stroke-width: 1;
+  }
+
+  .hm-meta {
+    fill: var(--sd-text-muted);
+    font-size: 9.8px;
+  }
+
+  .hm-meta-xs {
+    fill: var(--sd-text-muted);
+    font-size: 9px;
+  }
+
+  .hm-port-teal { fill: var(--sd-surface); stroke: var(--sd-teal); stroke-width: 1.6; }
+  .hm-port-amber { fill: var(--sd-surface); stroke: var(--sd-amber); stroke-width: 1.6; }
+  .hm-port-indigo { fill: var(--sd-surface); stroke: var(--sd-indigo); stroke-width: 1.6; }
+  .hm-port-emerald { fill: var(--sd-surface); stroke: var(--sd-emerald); stroke-width: 1.6; }
+
+  .hm-flow-teal {
+    fill: none;
+    stroke: var(--sd-teal);
+    stroke-width: 1.7;
+    stroke-dasharray: 5 5;
+    animation: hm-flow 1.8s linear infinite;
+  }
+
+  .hm-flow-amber {
+    fill: none;
+    stroke: var(--sd-amber);
+    stroke-width: 1.7;
+    stroke-dasharray: 5 5;
+    animation: hm-flow 1.8s linear infinite;
+  }
+
+  .hm-flow-indigo {
+    fill: none;
+    stroke: var(--sd-indigo);
+    stroke-width: 1.7;
+    stroke-dasharray: 5 5;
+    animation: hm-flow 1.8s linear infinite 0.35s;
+  }
+
+  .hm-flow-emerald {
+    fill: none;
+    stroke: var(--sd-emerald);
+    stroke-width: 1.7;
+    stroke-dasharray: 5 5;
+    animation: hm-flow 1.8s linear infinite 0.35s;
+  }
+
+  .hm-pulse-indigo {
+    fill: var(--sd-indigo);
+    opacity: 0.25;
+    animation: hm-pulse 2.6s ease-in-out infinite;
+  }
+
+  .sd-caption {
+    margin: 0.65rem 0 0;
+    padding: 0 0.25rem;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: var(--sd-text-muted);
+  }
+
+  @keyframes hm-flow {
+    from {
+      stroke-dashoffset: 20;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes hm-pulse {
+    0%,
+    100% {
+      opacity: 0.16;
+    }
+    50% {
+      opacity: 0.48;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .hm-flow-teal,
+    .hm-flow-amber,
+    .hm-flow-indigo,
+    .hm-flow-emerald,
+    .hm-pulse-indigo {
+      animation: none;
+    }
+  }
+</style>

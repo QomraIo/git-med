@@ -1,0 +1,255 @@
+---
+title: 5-Minute Quickstart
+description: Create a valid SMART v0.1.0-rc dataset with a brain MRI scan, study-level segmentation, segmentation keys, and sidecars — then inspect it with plain Python.
+sidebar:
+  label: 5-Minute Quickstart
+  order: 2
+---
+
+import { Aside, CardGrid, FileTree, LinkCard, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
+
+In five minutes, you will assemble a complete, valid **SMART `v0.1.0-rc`** repository on your local filesystem — with an acquired brain MRI volume, a study-level `nnunet` segmentation mask, a `segmentation_keys.json` label vocabulary, and optional lineage sidecars — then query it with plain `tree` and 10 lines of Python.
+
+## What You Will Build
+
+Before running any commands, here is the exact SMART directory tree you are about to create:
+
+<FileTree>
+
+- smart-brain-demo/
+  - **smart.json** Root SMART v0.1.0-rc manifest
+  - data/
+    - raw/
+      - a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21/ Subject UUIDv4
+        - baseline_2025/ Study
+          - t1ce/ Series
+            - **_meta.json** Series directory metadata
+            - **t1ce.nii.gz** Canonical compressed NIfTI volume
+  - segmentation/
+    - **segmentation_keys.json** Label IDs and PL0 composites
+    - nnunet/
+      - **_meta.json** Optional source-level target_sources
+      - a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21/ Same subject UUIDv4
+        - baseline_2025/ Study-level segmentation
+          - **tumor_mask.nii.gz** Native 3D deterministic mask
+          - tumor_mask.nii.gz.relations.json Optional explicit file lineage
+
+</FileTree>
+
+**Prerequisites:** Any POSIX shell (`bash` or `zsh`). To run the optional synthetic volume generator and 10-line inspection script, install `nibabel` and `numpy` (`pip install nibabel numpy`).
+
+## Build the Dataset
+
+<Steps>
+
+1. **Create the root `smart.json` manifest**
+
+   Every SMART repository is anchored by a minimal `smart.json` file at its root. Only `smart_version` is required; optional descriptive keys like `name` can be included without boilerplate.
+
+   ```bash
+   mkdir -p smart-brain-demo && cd smart-brain-demo
+
+   cat <<'EOF' > smart.json
+   {
+     "smart_version": "0.1.0-rc",
+     "name": "smart-brain-demo"
+   }
+   EOF
+   ```
+
+2. **Add an acquired brain MRI `.nii.gz` under `data/raw/` with `_meta.json`**
+
+   Assign the subject a global lowercase UUIDv4 and place the scan along the 6-level path `data/raw/<subject_uuid>/<study>/<series>/<instance>`. Add a visible `_meta.json` inside the series directory to record acquisition metadata.
+
+   ```bash
+   export SUBJECT="a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21"
+   export SERIES_DIR="data/raw/${SUBJECT}/baseline_2025/t1ce"
+   mkdir -p "${SERIES_DIR}"
+
+   cat <<'EOF' > "${SERIES_DIR}/_meta.json"
+   {
+     "modality": "MR",
+     "sequence": "T1ce",
+     "orientation": "RAS"
+   }
+   EOF
+   ```
+
+   Copy an existing `.nii.gz` scan to `${SERIES_DIR}/t1ce.nii.gz`, or generate a tiny synthetic 3D NIfTI-2 volume right now so you can run the entire guide end-to-end:
+
+   ```bash
+   python3 -c '
+   import numpy as np, nibabel as nib
+   vol = np.random.default_rng(0).normal(size=(32, 32, 16)).astype(np.float32)
+   nib.save(nib.Nifti2Image(vol, np.eye(4)), "data/raw/a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21/baseline_2025/t1ce/t1ce.nii.gz")
+   '
+   ```
+
+   <Aside type="tip" title="Format & source conventions in v0.1.0-rc">
+
+   Canonical 2D/3D/4D volumetric radiology scans and segmentations use **NIfTI `.nii.gz` only** (NIfTI-1 and NIfTI-2 are allowed; NIfTI-2 is preferred when supported, and uncompressed `.nii` is deferred). We place this scan under `data/raw` to represent internal acquired imaging; when you publish a de-identified outsider view, place it under `data/open` (`git-med` path auth gates private `data/*` subtrees by default).
+
+   </Aside>
+
+3. **Add a study-level segmentation `.nii.gz` and `segmentation_keys.json`**
+
+   Reuse the **exact same lowercase UUIDv4** (`same UUID = same subject`) and study identifier under `segmentation/nnunet/<subject_uuid>/<study>/`. Because a tumor segmentation frequently synthesizes information across an entire study, placing the mask directly at the study level keeps the tree clean.
+
+   First, define the label vocabulary in `segmentation/segmentation_keys.json`:
+
+   ```bash
+   export SEG_DIR="segmentation/nnunet/${SUBJECT}/baseline_2025"
+   mkdir -p "${SEG_DIR}"
+
+   cat <<'EOF' > segmentation/segmentation_keys.json
+   {
+     "type": "deterministic",
+     "value": {
+       "1": "enhancing_tumor",
+       "2": "edema"
+     },
+     "composite": {
+       "whole_tumor": "1 or 2"
+     }
+   }
+   EOF
+   ```
+
+   Notice three locked-in `segmentation_keys.json` rules:
+   - `type` is `"deterministic"` (or `"probabilistic"`). Single-layer deterministic masks stay native 3D `(X, Y, Z)` on disk; multi-layer or probabilistic masks add `+1D` on `axis = -1`.
+   - `value` maps integer IDs to **space-free label names** using `_` or `-`. Background `0` is omittable.
+   - `composite` defines optional PL0 boolean expressions such as `"whole_tumor": "1 or 2"`, evaluated dynamically without duplicating masks.
+
+   Next, place your mask at `${SEG_DIR}/tumor_mask.nii.gz` (or generate a matching synthetic 3D mask containing labels `1` and `2`):
+
+   ```bash
+   python3 -c '
+   import numpy as np, nibabel as nib
+   mask = np.zeros((32, 32, 16), dtype=np.uint8)
+   mask[10:20, 10:20, 6:10] = 2   # edema
+   mask[13:17, 13:17, 7:9]  = 1   # enhancing_tumor
+   nib.save(nib.Nifti2Image(mask, np.eye(4)), "segmentation/nnunet/a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21/baseline_2025/tumor_mask.nii.gz")
+   '
+   ```
+
+4. **Link sources or files with `_meta.json` or `.relations.json` (optional)**
+
+   Start lightweight: declaring `target_sources` once inside `segmentation/nnunet/_meta.json` tells tools which `data/{source}` streams this model targets. Only add a per-file `<exact_filename>.relations.json` sidecar when you need explicit file-to-file overrides.
+
+   <Tabs>
+   <TabItem label="Source-level (_meta.json)">
+
+   ```bash
+   cat <<'EOF' > segmentation/nnunet/_meta.json
+   {
+     "target_sources": ["data/raw"]
+   }
+   EOF
+   ```
+
+   </TabItem>
+   <TabItem label="File-level (.relations.json)">
+
+   ```bash
+   cat <<'EOF' > "${SEG_DIR}/tumor_mask.nii.gz.relations.json"
+   {
+     "include": [
+       "data/raw/a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21/baseline_2025/t1ce/t1ce.nii.gz"
+     ]
+   }
+   EOF
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   <Aside type="note" title="Preserve the exact filename on file sidecars">
+
+   File-level sidecars always append `.meta.json` or `.relations.json` to the **exact filename including extensions** — `tumor_mask.nii.gz.relations.json`, never `tumor_mask.relations.json`.
+
+   </Aside>
+
+5. **Explore with plain shell tools and 10 lines of Python**
+
+   Because SMART is purely file-based, you can inspect the entire dataset immediately with `tree` (or `ls -R`) — no database required:
+
+   ```bash
+   tree
+   ```
+
+   ```text
+   .
+   ├── data
+   │   └── raw
+   │       └── a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21
+   │           └── baseline_2025
+   │               └── t1ce
+   │                   ├── _meta.json
+   │                   └── t1ce.nii.gz
+   ├── segmentation
+   │   ├── nnunet
+   │   │   ├── _meta.json
+   │   │   └── a3f8c210-4b7d-4e9a-8c12-9f0e3a7b6d21
+   │   │       └── baseline_2025
+   │   │           ├── tumor_mask.nii.gz
+   │   │           └── tumor_mask.nii.gz.relations.json
+   │   └── segmentation_keys.json
+   └── smart.json
+   ```
+
+   Now load the manifest, scan volume, segmentation labels, and the `"whole_tumor": "1 or 2"` composite in 10 lines of standard Python:
+
+   ```python
+   import json
+   from pathlib import Path
+   import nibabel as nib
+
+   root = Path(".")
+   keys = json.loads((root / "segmentation/segmentation_keys.json").read_text())
+   scan = nib.load(next(root.glob("data/raw/*/*/*/*.nii.gz")))
+   mask = nib.load(next(root.glob("segmentation/nnunet/*/*/*.nii.gz"))).get_fdata()
+   whole_tumor = (mask == 1) | (mask == 2)  # composite: "1 or 2"
+   print("SMART:", json.loads((root / "smart.json").read_text())["smart_version"])
+   print("Scan:", scan.shape, "| Labels:", keys["value"], "| Whole tumor voxels:", int(whole_tumor.sum()))
+   ```
+
+   Running the script prints:
+
+   ```text
+   SMART: 0.1.0-rc
+   Scan: (32, 32, 16) | Labels: {'1': 'enhancing_tumor', '2': 'edema'} | Whole tumor voxels: 400
+   ```
+
+</Steps>
+
+## What You Just Unlocked
+
+- **Zero-friction collaboration:** A radiologist can add `segmentation/rdr-01/` alongside `segmentation/nnunet/` without touching a single existing file or metadata record.
+- **Ready for scale:** Your directory is already valid for version control and path-based access rules in `git-med`, and ready to merge with other cohorts via `qharmonize`.
+
+## Next Steps
+
+Continue into Layer 2 to learn the full path rules, reserved sources, and metadata/relation patterns:
+
+<CardGrid>
+  <LinkCard
+    title="6-Level Hierarchy & Sources"
+    description="Learn every L1 task, L2 data/* namespace (open, raw, atlas, stimuli, coil, kspace, complex), and atomic directory instances like *.ome.zarr/."
+    href="/git-med/smart/hierarchy/"
+  />
+  <LinkCard
+    title="Metadata, Sidecars & Relations"
+    description="Dive deeper into _meta.json inheritance, target_sources, <exact_filename>.meta.json, and explicit .relations.json graphs."
+    href="/git-med/smart/relations-and-metadata/"
+  />
+  <LinkCard
+    title="Segmentation Keys & Harmonization"
+    description="Explore multi-layer (+1D) masks, probabilistic tensors, PL0 composite expressions, and merging SMART datasets with qharmonize."
+    href="/git-med/smart/segmentation-and-harmonization/"
+  />
+  <LinkCard
+    title="Formats, DICOM & git-med Workflows"
+    description="See volumetric NIfTI rules, native non-volumetric modalities, DICOM SOP UIDs, and version-controlling SMART repos with git-med."
+    href="/git-med/smart/formats-and-dicom/"
+  />
+</CardGrid>

@@ -1,0 +1,174 @@
+/* ============================================================================
+ * SMART Standard (v0.1.0-rc) — Starlight Documentation Polish
+ * Refined medical-tech palette (Teal / Indigo) for Dark & Light modes
+ * ========================================================================== */
+
+:root {
+  /* Starlight Dark Theme Accent Tokens (Crisp Teal Primary) */
+  --sl-color-accent-low: #0a2e2c;
+  --sl-color-accent: #14b8a6;
+  --sl-color-accent-high: #99f6e4;
+
+  /* Semantic Palette Tokens */
+  --smart-teal: #14b8a6;
+  --smart-indigo: #6366f1;
+  --smart-amber: #f59e0b;
+  --smart-emerald: #10b981;
+  --smart-rose: #f43f5e;
+
+  --smart-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.22), 0 8px 24px rgba(0, 0, 0, 0.18);
+  --smart-diagram-shadow: 0 2px 6px rgba(0, 0, 0, 0.22), 0 14px 32px rgba(0, 0, 0, 0.2);
+}
+
+:root[data-theme='light'] {
+  /* Starlight Light Theme Accent Tokens (Accessible Deep Teal) */
+  --sl-color-accent-low: #ccfbf1;
+  --sl-color-accent: #0d9488;
+  --sl-color-accent-high: #115e59;
+
+  --smart-teal: #0d9488;
+  --smart-indigo: #4f46e5;
+  --smart-amber: #d97706;
+  --smart-emerald: #059669;
+  --smart-rose: #e11d48;
+
+  --smart-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 20px rgba(15, 23, 42, 0.06);
+  --smart-diagram-shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 10px 26px rgba(15, 23, 42, 0.06);
+}
+
+/* --------------------------------------------------------------------------
+ * SMART Diagram Figure Framing
+ * ------------------------------------------------------------------------ */
+.smart-diagram {
+  margin: 2rem 0;
+}
+
+.smart-diagram .sd-frame {
+  border-color: var(--sl-color-gray-5);
+  border-radius: 12px;
+  box-shadow: var(--smart-diagram-shadow);
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.smart-diagram .sd-frame:hover {
+  border-color: color-mix(in srgb, var(--smart-teal) 55%, var(--sl-color-gray-5));
+}
+
+.smart-diagram .sd-caption {
+  margin-top: 0.7rem;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: var(--sl-color-gray-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------------
+ * Crisp Technical Table Typography
+ * ------------------------------------------------------------------------ */
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 10px;
+  overflow: hidden;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content thead th {
+  background: var(--sl-color-bg-nav);
+  color: var(--sl-color-gray-2);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.72rem 0.95rem;
+  border-bottom: 1px solid var(--sl-color-gray-5);
+  text-align: left;
+}
+
+.sl-markdown-content tbody td {
+  padding: 0.72rem 0.95rem;
+  border-bottom: 1px solid var(--sl-color-hairline);
+  vertical-align: top;
+  line-height: 1.5;
+}
+
+.sl-markdown-content tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.sl-markdown-content tbody tr {
+  transition: background-color 140ms ease;
+}
+
+.sl-markdown-content tbody tr:hover {
+  background: color-mix(in srgb, var(--smart-teal) 5%, transparent);
+}
+
+/* Crisp inline code pills */
+.sl-markdown-content :not(pre) > code {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 5px;
+  padding: 0.12rem 0.36rem;
+  font-size: 0.85em;
+}
+
+/* --------------------------------------------------------------------------
+ * Starlight Cards & Link Cards — Restrained Elevation Polish
+ * ------------------------------------------------------------------------ */
+.card,
+.sl-link-card {
+  border-radius: 11px;
+  border-color: var(--sl-color-gray-5);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.card:hover,
+.sl-link-card:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--smart-teal) 58%, var(--sl-color-gray-5));
+  box-shadow: var(--smart-card-shadow);
+}
+
+/* Subtle dual teal-indigo accent on primary Starlight hero action */
+.sl-link-button.primary {
+  background: linear-gradient(135deg, var(--smart-teal), var(--smart-indigo));
+  border-color: transparent;
+  color: #ffffff;
+  transition: filter 160ms ease, transform 160ms ease;
+}
+
+.sl-link-button.primary:hover {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+}
+
+/* Sidebar active indicator refinement */
+nav.sidebar a[aria-current='page'] {
+  font-weight: 600;
+}
+
+/* --------------------------------------------------------------------------
+ * Motion Accessibility
+ * ------------------------------------------------------------------------ */
+@media (prefers-reduced-motion: reduce) {
+  .smart-diagram .sd-frame,
+  .sl-markdown-content tbody tr,
+  .card,
+  .sl-link-card,
+  .sl-link-button.primary {
+    transition: none;
+  }
+
+  .card:hover,
+  .sl-link-card:hover,
+  .sl-link-button.primary:hover {
+    transform: none;
+  }
+}

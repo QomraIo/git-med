@@ -1,0 +1,105 @@
+---
+title: SMART Standard
+description: A file-based dataset standard (v0.1.0-rc) for organizing multimodal medical imaging, annotations, and metadata at scale.
+sidebar:
+  label: Overview & Philosophy
+  order: 1
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+import SmartTreeDiagram from '../../../components/smart/SmartTreeDiagram.astro';
+
+**SMART** (`v0.1.0-rc`) is an open, **file-based dataset standard** for medical imaging and health AI at scale. It gives acquired scans, multi-annotator segmentations, clinical labels, reports, and model outputs one predictable directory layout — explorable with plain `ls`, `tree`, and standard Python libraries, with no database or proprietary SDK required.
+
+<Aside type="note" title="Release Candidate — v0.1.0-rc">
+  SMART `v0.1.0-rc` locks in the core 6-level hierarchy, canonical `.nii.gz` volumetric format, JSON sidecars, and segmentation key conventions. It co-evolves alongside `git-med` (its primary DVCS implementation) and `qharmonize`.
+</Aside>
+
+## See SMART in 10 Seconds
+
+Every SMART repository begins with a minimal `smart.json` manifest at the root and organizes assets top-down across six predictable levels: `{task}/{source}/{subject_uuid}/{study}/{series}/{instance}`.
+
+<SmartTreeDiagram />
+
+Three structural choices do most of the heavy lifting:
+
+- **Task-first (`L1`), source-second (`L2`):** Acquired data (`data/raw`, `data/open`) and downstream work (`segmentation/rdr-01`, `segmentation/nnunet`) live in clean, non-overlapping subtrees. Multiple clinicians and models work side-by-side without overwriting each other.
+- **Global subject identity (`L3`):** Every patient is identified by a lowercase UUIDv4. Across tasks, sources, and merged datasets, **same UUID = same subject**.
+- **Visible JSON sidecars:** Directory metadata lives in `_meta.json`; file-level metadata and lineage live in `<exact_filename>.meta.json` and `<exact_filename>.relations.json`. Nothing is hidden in dotfiles or opaque databases.
+
+## Design Philosophy
+
+Medical AI datasets usually fail at one of two extremes: **zero restrictions** (ad-hoc folder trees that break every dataloader) or **over-restriction** (ceremonial schemas so rigid that teams bypass them the moment real clinical data arrives). SMART is engineered to sit cleanly between them:
+
+1. **File-based first:** You should never need a running database, server, or bespoke client just to inspect what is inside a dataset.
+2. **Consistent across all tasks:** One uniform layout spans `data`, `segmentation`, `classification`, `detection`, `report`, `registration`, and `generative` outputs — with room to extend cleanly with lowercase, path-safe task names.
+3. **Balanced structure:** Strict where automation depends on it (subject UUIDs, volumetric `.nii.gz`, space-free segmentation labels), flexible where clinical reality varies (study/series naming, open JSON metadata, native non-volumetric formats).
+4. **Optimal for git-like tree operations:** Top-down `{task}/{source}` partitioning makes branching, diffing, parallel annotation merges, and path-based access control (such as opening `data/open` while gating private `data/*`) first-class operations.
+
+### How SMART Complements DICOM and BIDS
+
+SMART is built to work alongside existing clinical and research standards rather than erase what they do well:
+
+| Standard | Primary Strength | Where SMART Complements It |
+| :--- | :--- | :--- |
+| **DICOM** | Clinical acquisition, PACS/VNA archives, and scanner-grade hospital interoperability. | SMART turns clinical series into canonical `.nii.gz` volumes organized by task and source — directly consumable by ML loaders and version-control trees while retaining lossless DICOM metadata for round-tripping. |
+| **BIDS** | Reproducible neuroimaging studies (MRI, fMRI, EEG/MEG) with strong community tooling and subject-first layouts. | SMART targets multi-task, multi-annotator clinical AI across modalities (radiology, WSI/OME-Zarr, 2D RGB) with source isolation, global UUIDv4 subjects, and path-level access control without strict filename key-value templates. |
+| **SMART (`v0.1.0-rc`)** | Multimodal health AI datasets built for collaboration, harmonization, and distributed version control. | Ingests smoothly from DICOM, BIDS, and custom lab folders via `qharmonize`, and versions natively in `git-med`. |
+
+## The Qomra Open-Source Ecosystem
+
+SMART is one pillar of the **Qomra** open-source suite for Health AI at scale. Each component has one clear responsibility:
+
+<CardGrid>
+  <Card title="SMART" icon="document">
+    **The dataset standard.** Defines the file-based 6-level layout, canonical volumetric and native modality rules, JSON sidecars, and `segmentation_keys.json` conventions on disk.
+  </Card>
+  <Card title="git-med" icon="setting">
+    **DVCS for medical data.** The primary implementation of SMART — both co-evolve together. Adds content-addressed binary storage, branching, automatic cohort mixing, hidden-history splits, and default path-based auth that gates private `data/*` while exposing `data/open`.
+  </Card>
+  <Card title="qharmonize" icon="puzzle">
+    **Dataset transformation & merging.** Converts existing DICOM, BIDS, or custom datasets into compliant SMART repositories and unifies multiple SMART datasets across shared subject UUIDs and goal-driven label vocabularies.
+  </Card>
+</CardGrid>
+
+## `v0.1.0-rc` at a Glance
+
+| Aspect | Locked-In `v0.1.0-rc` Rule |
+| :--- | :--- |
+| **Root Manifest** | Minimal `smart.json` at repository root (`{"smart_version": "0.1.0-rc"}`, optional fields like `name`). |
+| **Hierarchy (`L1`–`L6`)** | `{task}/{source}/{subject_uuid}/{study}/{series}/{instance}`. Sharding is deferred past initial adoption. |
+| **Tasks (`L1`)** | `data`, `segmentation`, `classification`, `detection`, `report`, `registration`, `generative` (lowercase, path-safe, extensible). |
+| **Sources (`L2`)** | Operator or soft ownership (MD, annotator, model, or stream). Under `data/`: `open`, `raw`, `atlas`, `stimuli`, `coil`, `kspace`, `complex` (`<subject_uuid>` is optional under `data/atlas` and `data/stimuli`). |
+| **Imaging Formats** | Canonical volumetric 2D/3D/4D radiology & segmentations: **NIfTI `.nii.gz` only** (NIfTI-1 & NIfTI-2 allowed, NIfTI-2 preferred; uncompressed `.nii` deferred). Non-volumetric modalities accepted natively (all WSI formats including atomic `*.ome.zarr/` directories, RTSTRUCT/GeoJSON, 2D RGB). |
+| **Sidecars & Labels** | Always `.json`: `_meta.json` for directories; `<exact_filename>.meta.json` and `<exact_filename>.relations.json` for files. Segmentation labels live in `segmentation/segmentation_keys.json` (`type`, `value`, optional `layers`, optional PL0 `composite`). |
+
+## Layered Reading Path
+
+SMART documentation is structured in four progressive layers. Start with the 5-minute hands-on guide, then go as deep as your workflow requires.
+
+<CardGrid>
+  <Card title="Layer 1 · 5-Minute Quickstart" icon="rocket">
+    Build a valid SMART `v0.1.0-rc` dataset from scratch — MRI scan, segmentation mask, `segmentation_keys.json`, and sidecars — then inspect it in 10 lines of Python.
+
+    [Start the 5-Minute Quickstart →](/git-med/smart/quickstart/)
+  </Card>
+  <Card title="Layer 2 · Core Concepts" icon="list-format">
+    Understand the 6-level tree, canonical tasks and `data/*` sources, atomic directory instances, and how `_meta.json` and `.relations.json` wire datasets together without a database.
+
+    [6-Level Hierarchy & Sources →](/git-med/smart/hierarchy/)
+
+    [Metadata, Sidecars & Relations →](/git-med/smart/relations-and-metadata/)
+  </Card>
+  <Card title="Layer 3 · Deep Reference" icon="open-book">
+    Master deterministic, probabilistic, and multi-layer (`+1D`) segmentations, PL0 composite labels, automatic `git-med mix`, DICOM SOP UIDs, and forge workflows.
+
+    [Segmentation Keys & Harmonization →](/git-med/smart/segmentation-and-harmonization/)
+
+    [Formats, DICOM & git-med Workflows →](/git-med/smart/formats-and-dicom/)
+  </Card>
+  <Card title="Layer 4 · Formal Specification" icon="document">
+    Compact normative reference for SMART `v0.1.0-rc` covering exact path grammar, reserved filenames, JSON rules, and scope.
+
+    [Read the Formal v0.1.0-rc Reference →](/git-med/smart/specification/)
+  </Card>
+</CardGrid>

@@ -1,0 +1,167 @@
+---
+title: Formats, DICOM Interop & git-med Workflows
+description: Volumetric NIfTI .nii.gz rules, non-volumetric modalities and *.ome.zarr/ atomic instances, header hygiene, DICOM SOPInstanceUID governance, and git-med/git-med-forge companion workflows.
+sidebar:
+  label: Formats, DICOM & git-med
+  order: 6
+---
+
+import { Aside, Badge, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Badge text="SMART v0.1.0-rc" variant="note" /> <Badge text="Interoperability & Operations" variant="tip" />
+
+SMART `v0.1.0-rc` keeps core dataset files strictly format-native and portable while delegating access control, ML data splits, clinical review gates, and GDPR erasure to the version-control and forge layer (`git-med` and `git-med-forge`).
+
+---
+
+## 1. Volumetric Radiology & Segmentation Formats
+
+In SMART `v0.1.0-rc`, the canonical format for 2D/3D/4D volumetric radiology imaging (MR, CT, PET, 3D/4D ultrasound) and volumetric segmentation masks is **gzip-compressed NIfTI (`.nii.gz`) only**.
+
+| Format | Status in `v0.1.0-rc` | Guidance |
+| :--- | :--- | :--- |
+| **NIfTI-2 (`.nii.gz`)** | **Allowed (Preferred)** | Preferred whenever supported by the authoring toolchain: 64-bit dimensions, 64-bit byte offsets, and `float64` affine precision. |
+| **NIfTI-1 (`.nii.gz`)** | **Allowed** | Fully supported for compatibility with legacy clinical and neuroimaging pipelines. |
+| **Uncompressed `.nii`** | **Omitted** | Intentionally excluded in `v0.1.0-rc`; will be introduced once Qomra's custom compression algorithms land in storage. |
+
+<Aside type="note" title="Why .nii.gz Only in v0.1.0-rc?">
+  Requiring `.nii.gz` guarantees compact, uniform archival across clinical and ML tooling today without locking SMART into ad-hoc wrappers. Support for uncompressed `.nii` is scheduled alongside Qomra's native storage-layer compression engine so raw uncompressed payloads never bloat repository transfers.
+</Aside>
+
+---
+
+## 2. Non-Volumetric Modalities & Directory-Backed Instances
+
+Non-volumetric biomedical modalities are accepted natively at Level 6 in `v0.1.0-rc` without forcing unnatural volumetric wrappers. SMART `v0.1.0-rc` intentionally does **not** mandate a single Whole-Slide Imaging (WSI) container format yet — all WSI formats are accepted.
+
+| Modality Class | Accepted Native Examples | Level-6 Structure |
+| :--- | :--- | :--- |
+| **Whole-Slide Imaging (WSI)** | `*.ome.zarr/`, `.svs`, `.tif` / `.tiff`, DICOM WSI | File or atomic directory-backed instance |
+| **Radiotherapy & Vector Overlays** | RTSTRUCT, GeoJSON (`.geojson`) | Regular Level-6 file |
+| **2D Clinical RGB Imaging** | `.png`, `.jpg` (dermatology, endoscopy, fundus, gross pathology) | Regular Level-6 file |
+
+### Atomic Directory-Backed Instances (`*.ome.zarr/`)
+
+Formats stored as directory trees — notably OME-Zarr (`*.ome.zarr/`) — are treated as **atomic Level-6 instances**:
+
+- SMART parsers and `git-med` indexers MUST treat the `*.ome.zarr/` directory as a single opaque leaf instance at Level 6 and MUST NOT interpret internal Zarr groups or chunk directories as deeper SMART levels.
+- Instance metadata MUST be stored as a **sibling sidecar** beside the directory inside the Level-5 `series/` folder using the exact directory name (`<instance>.zarr.meta.json`):
+
+```txt
+data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/he_stain/
+├── _meta.json
+├── slide_01.ome.zarr/
+│   ├── .zattrs
+│   ├── .zgroup
+│   └── 0/
+└── slide_01.ome.zarr.meta.json
+```
+
+---
+
+## 3. Header & Metadata Hygiene
+
+Every compliant SMART ingestion, conversion, or de-identification pipeline MUST enforce three header invariants:
+
+1. **Preserve NIfTI Spatial & Intensity Transforms:** Writers and converters MUST preserve faithful `qform` and `sform` spatial matrices (`qform_code`, `sform_code`, quaternions, affine rows) and intensity scaling parameters (`scl_slope`, `scl_inter`). Silently resetting slope/intercept or stripping spatial orientation invalidates Hounsfield units and cross-series registration.
+2. **Retain Lossless DICOM Metadata in Sidecars:** For scans ingested from clinical DICOM, retain lossless DICOM attributes in directory-level `_meta.json` (Patient, Study, and Series Information Entities) and instance-level `.meta.json` sidecars (Instance tags), aligned with the [DICOM Tag Rules](/git-med/dcm_tags_rules/). This preserves full clinical fidelity when projecting back via `git-med view dicom`.
+3. **Scrub NIfTI Free-Text Headers in `data/open`:** Every `.nii.gz` placed in `data/open/` (the de-identified preview tier) MUST scrub NIfTI free-text header fields — specifically `descrip`, `aux_file`, and `db_name` — to ensure zero residual PHI leaks inside binary file headers.
+
+---
+
+## 4. DICOM `SOPInstanceUID` Governance
+
+SMART bridges clinical PACS/VNA archives and research repositories with three deterministic `SOPInstanceUID` rules:
+
+| Scenario | Normative `SOPInstanceUID` Rule | Mapping Key |
+| :--- | :--- | :--- |
+| **1. Ingested Clinical DICOM (Unmodified)** | Preserve the original `(0008,0018)` `SOPInstanceUID` verbatim and record the mapping in `.meta.json`. | `(origin_commit, path)` — **`branch` is dropped** from the UID mapping key and retained only in `provenance`. |
+| **2. Modified Clinical DICOM** | Any content/pixel edit in a new commit (e.g., defacing, skull-stripping, pixel editing) creates a **new SOP Instance**; mint a new `SOPInstanceUID` anchored to the modifying commit. | `(modifying_commit, path)` |
+| **3. Non-DICOM / Newly Created File** | Derive deterministically from `(origin_commit, path)` when DICOM interop is needed. Qomra mints DICOM-valid `2.25.<uint128>` UIDs (salted on external de-identified release). | `(origin_commit, path)` (+ release salt on external de-ID export) |
+
+<Aside type="tip" title="Zero Overhead for Pure Research Repositories">
+  Dropping `branch` from the UID mapping key guarantees that merging, cherry-picking, or mixing an unchanged commit across branches never churns clinical UIDs. Pure research repositories are **never forced** to generate or store DICOM UIDs until clinical simulation or DICOM export is requested.
+</Aside>
+
+### `.meta.json` Sidecar Examples
+
+<Tabs>
+  <TabItem label="Preserved Clinical DICOM UID">
+```json title="data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/t1ce/t1ce.nii.gz.meta.json"
+{
+  "provenance": "https://forge.qomra.io/hospital-a/neuro.git@main#8c4e12a9f03b",
+  "dicom": {
+    "SOPClassUID": "1.2.840.10008.5.1.4.1.1.4",
+    "SOPInstanceUID": "1.2.826.0.1.3680043.8.498.11992140914275869043182",
+    "Modality": "MR",
+    "RescaleSlope": 1.0,
+    "RescaleIntercept": 0.0
+  },
+  "sop_uid_mapping": {
+    "origin_commit": "8c4e12a9f03b",
+    "path": "data/raw/550e8400-e29b-41d4-a716-446655440000/study-2026-01/t1ce/t1ce.nii.gz",
+    "sop_instance_uid": "1.2.826.0.1.3680043.8.498.11992140914275869043182",
+    "source": "preserved"
+  }
+}
+```
+  </TabItem>
+  <TabItem label="Derived 2.25.<uint128> UID (Salted Release)">
+```json title="segmentation/rdr-01/550e8400-e29b-41d4-a716-446655440000/study-2026-01/t1ce/mask.nii.gz.meta.json"
+{
+  "provenance": "https://forge.qomra.io/research/brats-sim.git@release-2026#4d20f91e7a6c",
+  "sop_uid_mapping": {
+    "origin_commit": "4d20f91e7a6c",
+    "path": "segmentation/rdr-01/550e8400-e29b-41d4-a716-446655440000/study-2026-01/t1ce/mask.nii.gz",
+    "sop_instance_uid": "2.25.241785163922925834941235204192837465109",
+    "source": "derived",
+    "salted": true
+  }
+}
+```
+  </TabItem>
+</Tabs>
+
+Qomra's `2.25.<uint128>` derivation conforms to DICOM PS3.5 / ITU-T X.667 (`<= 64` characters, strictly numeric dot-separated components). Salting external de-identified releases prevents external consumers from reversing UIDs back to internal repository paths or commit hashes.
+
+---
+
+## 5. `git-med` & `git-med-forge` Companion Workflows
+
+SMART intentionally omits workflow manifests, split directories, approval flags, and access-control sidecars from the dataset tree. All four operational workflows are handled cleanly by `git-med` and `git-med-forge`:
+
+### Path-Level Access Control
+
+- By default, `git-med-forge` places `data/*` behind authentication/RBAC while exposing `data/open/` for de-identified dataset previews.
+- Glob queries such as `data/*` **silently intersect** with the caller's authorized path set — restricted cohorts are omitted cleanly without leaking existence or requiring separate public mirrors. See [Authentication & RBAC](/git-med/authentication/) for token and role configuration.
+
+### ML Train / Val / Test Splits (Branches with Hidden History)
+
+- SMART has **no `splits/` directory**. Train, validation, and held-out test splits are expressed as **branches with hidden history**.
+- Access prior to a boundary commit `<commit_x>` requires explicit authorization. `git-med-forge` enforces this boundary using **Git Protocol v2 `shallow <commit_x>`** responses combined with **commit/tree-scoped LFS authorization**, preventing unauthorized callers from traversing history or fetching held-out test blobs by hash.
+
+### Clinical Review & Approval (Protected `main` + Pull Requests)
+
+- Clinical sign-off uses standard Git branch governance rather than mutable JSON flags:
+  - **Protected `main` branch:** Represents clinically reviewed and approved ground truth.
+  - **Feature / annotator branches:** Host work-in-progress annotations and pre-review model outputs.
+  - **Pull Request merge to `main`:** Serves as the cryptographically signed, auditable review and approval event.
+
+### Patient & File Deletion (GDPR Right to Erasure)
+
+When a patient withdraws consent or a file must be erased for regulatory compliance:
+
+1. **Purge raw payload only:** Delete the underlying binary object from LFS/object storage.
+2. **Retain Merkle hash in history:** Keep the content hash inside Git trees and historical commits so cryptographic repository integrity across prior releases remains unbroken.
+3. **Opaque `410 Gone` signaling:** When a client requests a purged object, `git-med-forge` returns an explicit `"purged"` list with HTTP `410 Gone` containing **strictly opaque hashes or UUIDs and zero PHI**:
+
+```json title="HTTP 410 Gone — Purged Object Response"
+{
+  "error": "object_purged",
+  "status": 410,
+  "purged": [
+    "sha256:9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca7",
+    "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  ]
+}
+```

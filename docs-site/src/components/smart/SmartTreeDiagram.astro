@@ -1,0 +1,560 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const {
+  caption = 'The 6-level SMART directory hierarchy: symmetric {task}/{source}/{subject_uuid}/{study}/{series}/{instance} trees anchored at smart.json, with _meta.json sidecars allowed at any level.',
+} = Astro.props;
+---
+
+<figure class="smart-diagram not-content">
+  <div class="sd-frame">
+    <svg
+      viewBox="0 0 920 396"
+      role="img"
+      aria-labelledby="st-title st-desc"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <title id="st-title">SMART 6-Level Directory Hierarchy</title>
+      <desc id="st-desc">
+        Horizontal tiered diagram rooted at smart.json showing the 6 SMART levels (L1 Task, L2 Source, L3 Subject UUID, L4 Study, L5 Series, L6 Instance) across two symmetric parallel branches: data/raw/.../t1.nii.gz and segmentation/nnunet/.../mask.nii.gz.
+      </desc>
+
+      <defs>
+        <pattern id="st-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="1.5" cy="1.5" r="0.9" class="st-grid-dot" />
+        </pattern>
+        <marker id="st-arrow-teal" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="st-fill-teal" />
+        </marker>
+        <marker id="st-arrow-indigo" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="st-fill-indigo" />
+        </marker>
+      </defs>
+
+      <!-- Subtle dot-grid canvas -->
+      <rect x="0" y="0" width="920" height="396" rx="10" class="st-canvas" />
+      <rect x="0" y="0" width="920" height="396" rx="10" fill="url(#st-grid)" />
+
+      <!-- Vertical column guide hairlines -->
+      <g class="st-guides">
+        <line x1="68" y1="68" x2="68" y2="306" />
+        <line x1="194" y1="68" x2="194" y2="306" />
+        <line x1="316" y1="68" x2="316" y2="306" />
+        <line x1="437" y1="68" x2="437" y2="306" />
+        <line x1="558" y1="68" x2="558" y2="306" />
+        <line x1="678" y1="68" x2="678" y2="306" />
+        <line x1="825" y1="68" x2="825" y2="306" />
+      </g>
+
+      <!-- Tier Header Strip -->
+      <g class="st-headers">
+        <rect x="34" y="18" width="68" height="20" rx="10" class="st-pill-neutral" />
+        <text x="68" y="31.5" text-anchor="middle" class="st-pill-txt-neutral">ROOT</text>
+        <text x="68" y="54" text-anchor="middle" class="st-col-sub">repo root</text>
+
+        <rect x="164" y="18" width="60" height="20" rx="10" class="st-pill-neutral" />
+        <text x="194" y="31.5" text-anchor="middle" class="st-pill-txt-neutral">L1</text>
+        <text x="194" y="54" text-anchor="middle" class="st-col-sub st-mono">{'{task}'}</text>
+
+        <rect x="286" y="18" width="60" height="20" rx="10" class="st-pill-neutral" />
+        <text x="316" y="31.5" text-anchor="middle" class="st-pill-txt-neutral">L2</text>
+        <text x="316" y="54" text-anchor="middle" class="st-col-sub st-mono">{'{source}'}</text>
+
+        <rect x="407" y="18" width="60" height="20" rx="10" class="st-pill-neutral" />
+        <text x="437" y="31.5" text-anchor="middle" class="st-pill-txt-neutral">L3</text>
+        <text x="437" y="54" text-anchor="middle" class="st-col-sub st-mono">{'{subject_uuid}'}</text>
+
+        <rect x="528" y="18" width="60" height="20" rx="10" class="st-pill-neutral" />
+        <text x="558" y="31.5" text-anchor="middle" class="st-pill-txt-neutral">L4</text>
+        <text x="558" y="54" text-anchor="middle" class="st-col-sub st-mono">{'{study}'}</text>
+
+        <rect x="648" y="18" width="60" height="20" rx="10" class="st-pill-neutral" />
+        <text x="678" y="31.5" text-anchor="middle" class="st-pill-txt-neutral">L5</text>
+        <text x="678" y="54" text-anchor="middle" class="st-col-sub st-mono">{'{series}'}</text>
+
+        <rect x="795" y="18" width="60" height="20" rx="10" class="st-pill-neutral" />
+        <text x="825" y="31.5" text-anchor="middle" class="st-pill-txt-neutral">L6</text>
+        <text x="825" y="54" text-anchor="middle" class="st-col-sub st-mono">{'{instance}'}</text>
+      </g>
+
+      <!-- Parallel Identity Mirror Connectors (L3 - L5) -->
+      <g class="st-mirror">
+        <line x1="437" y1="156" x2="437" y2="230" class="st-mirror-line" />
+        <line x1="558" y1="156" x2="558" y2="230" class="st-mirror-line" />
+        <line x1="678" y1="156" x2="678" y2="230" class="st-mirror-line" />
+        <rect x="462" y="182" width="192" height="22" rx="11" class="st-mirror-pill" />
+        <text x="558" y="196.5" text-anchor="middle" class="st-mirror-txt">symmetric L3–L5 identity mirror</text>
+      </g>
+
+      <!-- Continuous Base + Animated Signal Paths (rendered behind opaque cards) -->
+      <!-- Top Branch: data/raw (Teal) -->
+      <path
+        d="M 116 180 C 129 180, 126 126, 140 126 L 748 126"
+        class="st-track-base-teal"
+      />
+      <path
+        d="M 116 180 C 129 180, 126 126, 140 126 L 747 126"
+        class="st-track-flow-teal"
+        marker-end="url(#st-arrow-teal)"
+      />
+
+      <!-- Bottom Branch: segmentation/nnunet (Indigo) -->
+      <path
+        d="M 116 206 C 129 206, 126 260, 140 260 L 748 260"
+        class="st-track-base-indigo"
+      />
+      <path
+        d="M 116 206 C 129 206, 126 260, 140 260 L 747 260"
+        class="st-track-flow-indigo"
+        marker-end="url(#st-arrow-indigo)"
+      />
+
+      <!-- Root Node: smart.json -->
+      <g class="st-root">
+        <rect x="20" y="156" width="96" height="74" rx="10" class="st-card-root" />
+        <rect x="20" y="156" width="96" height="3.5" rx="1.75" class="st-bar-root" />
+        <circle cx="34" cy="176" r="4" class="st-dot-root-pulse" />
+        <circle cx="34" cy="176" r="2.5" class="st-fill-teal" />
+        <text x="43" y="179.5" class="st-eyebrow-root">MANIFEST</text>
+        <text x="68" y="200" text-anchor="middle" class="st-node-mono st-bold">smart.json</text>
+        <text x="68" y="216" text-anchor="middle" class="st-node-meta">v0.1.0-rc</text>
+        <circle cx="116" cy="180" r="3" class="st-port-teal" />
+        <circle cx="116" cy="206" r="3" class="st-port-indigo" />
+      </g>
+
+      <!-- Branch A Eyebrow -->
+      <text x="138" y="88" class="st-branch-label-teal">IMAGING DATA BRANCH</text>
+
+      <!-- Branch A Nodes (Teal) -->
+      <g class="st-branch-teal">
+        <!-- L1: data/ -->
+        <rect x="138" y="96" width="112" height="60" rx="9" class="st-card-teal" />
+        <text x="194" y="122" text-anchor="middle" class="st-node-mono st-txt-teal">data/</text>
+        <text x="194" y="140" text-anchor="middle" class="st-node-meta">imaging task</text>
+
+        <!-- L2: raw/ -->
+        <rect x="268" y="96" width="96" height="60" rx="9" class="st-card-teal" />
+        <text x="316" y="122" text-anchor="middle" class="st-node-mono st-txt-teal">raw/</text>
+        <text x="316" y="140" text-anchor="middle" class="st-node-meta">scanner source</text>
+
+        <!-- L3: subject_uuid -->
+        <rect x="382" y="96" width="110" height="60" rx="9" class="st-card-teal" />
+        <text x="437" y="122" text-anchor="middle" class="st-node-mono">550e8400…/</text>
+        <text x="437" y="140" text-anchor="middle" class="st-node-meta">subject UUID</text>
+
+        <!-- L4: study -->
+        <rect x="510" y="96" width="96" height="60" rx="9" class="st-card-teal" />
+        <text x="558" y="122" text-anchor="middle" class="st-node-mono">study-01/</text>
+        <text x="558" y="140" text-anchor="middle" class="st-node-meta">clinical visit</text>
+
+        <!-- L5: series -->
+        <rect x="624" y="96" width="108" height="60" rx="9" class="st-card-teal" />
+        <text x="678" y="122" text-anchor="middle" class="st-node-mono">t1_mprage/</text>
+        <text x="678" y="140" text-anchor="middle" class="st-node-meta">MRI sequence</text>
+
+        <!-- L6: instance + _meta.json -->
+        <rect x="750" y="94" width="150" height="64" rx="9" class="st-card-leaf-teal" />
+        <circle cx="766" cy="115" r="4.5" class="st-pulse-teal" />
+        <circle cx="766" cy="115" r="2.8" class="st-fill-teal" />
+        <text x="778" y="119" class="st-node-mono st-bold st-txt-teal">t1.nii.gz</text>
+        <rect x="762" y="130" width="126" height="20" rx="5" class="st-sidecar-chip" />
+        <text x="825" y="143.5" text-anchor="middle" class="st-sidecar-txt">+ _meta.json</text>
+      </g>
+
+      <!-- Branch B Eyebrow -->
+      <text x="138" y="222" class="st-branch-label-indigo">DERIVED ANNOTATION BRANCH</text>
+
+      <!-- Branch B Nodes (Indigo) -->
+      <g class="st-branch-indigo">
+        <!-- L1: segmentation/ -->
+        <rect x="138" y="230" width="112" height="60" rx="9" class="st-card-indigo" />
+        <text x="194" y="256" text-anchor="middle" class="st-node-mono st-txt-indigo">segmentation/</text>
+        <text x="194" y="274" text-anchor="middle" class="st-node-meta">derived task</text>
+
+        <!-- L2: nnunet/ -->
+        <rect x="268" y="230" width="96" height="60" rx="9" class="st-card-indigo" />
+        <text x="316" y="256" text-anchor="middle" class="st-node-mono st-txt-indigo">nnunet/</text>
+        <text x="316" y="274" text-anchor="middle" class="st-node-meta">model source</text>
+
+        <!-- L3: subject_uuid -->
+        <rect x="382" y="230" width="110" height="60" rx="9" class="st-card-indigo" />
+        <text x="437" y="256" text-anchor="middle" class="st-node-mono">550e8400…/</text>
+        <text x="437" y="274" text-anchor="middle" class="st-node-meta">same UUID</text>
+
+        <!-- L4: study -->
+        <rect x="510" y="230" width="96" height="60" rx="9" class="st-card-indigo" />
+        <text x="558" y="256" text-anchor="middle" class="st-node-mono">study-01/</text>
+        <text x="558" y="274" text-anchor="middle" class="st-node-meta">same study</text>
+
+        <!-- L5: series -->
+        <rect x="624" y="230" width="108" height="60" rx="9" class="st-card-indigo" />
+        <text x="678" y="256" text-anchor="middle" class="st-node-mono">t1_mprage/</text>
+        <text x="678" y="274" text-anchor="middle" class="st-node-meta">same series</text>
+
+        <!-- L6: instance + _meta.json -->
+        <rect x="750" y="228" width="150" height="64" rx="9" class="st-card-leaf-indigo" />
+        <circle cx="766" cy="249" r="4.5" class="st-pulse-indigo" />
+        <circle cx="766" cy="249" r="2.8" class="st-fill-indigo" />
+        <text x="778" y="253" class="st-node-mono st-bold st-txt-indigo">mask.nii.gz</text>
+        <rect x="762" y="264" width="126" height="20" rx="5" class="st-sidecar-chip" />
+        <text x="825" y="277.5" text-anchor="middle" class="st-sidecar-txt">+ _meta.json</text>
+      </g>
+
+      <!-- Canonical Path Footer Bar -->
+      <g class="st-footer">
+        <rect x="20" y="324" width="880" height="52" rx="9" class="st-footer-bar" />
+        <rect x="34" y="339" width="106" height="22" rx="5" class="st-pill-accent" />
+        <text x="87" y="353.5" text-anchor="middle" class="st-pill-txt-accent">CANONICAL PATH</text>
+        <text x="156" y="354" class="st-footer-path">
+          {'{task}/{source}/{subject_uuid}/{study}/{series}/{instance}'}
+        </text>
+        <line x1="600" y1="336" x2="600" y2="364" class="st-footer-sep" />
+        <circle cx="622" cy="350" r="3.5" class="st-fill-teal" />
+        <text x="632" y="353.5" class="st-legend-txt">data/raw</text>
+        <circle cx="708" cy="350" r="3.5" class="st-fill-indigo" />
+        <text x="718" y="353.5" class="st-legend-txt">segmentation/nnunet</text>
+      </g>
+    </svg>
+  </div>
+  {caption && <figcaption class="sd-caption">{caption}</figcaption>}
+</figure>
+
+<style>
+  .smart-diagram {
+    --sd-canvas: var(--sl-color-bg-nav, #181b22);
+    --sd-surface: var(--sl-color-bg, #111318);
+    --sd-border: var(--sl-color-gray-5, #334155);
+    --sd-line: var(--sl-color-gray-4, #64748b);
+    --sd-text: var(--sl-color-white, #f1f5f9);
+    --sd-text-secondary: var(--sl-color-gray-2, #cbd5e1);
+    --sd-text-muted: var(--sl-color-gray-3, #94a3b8);
+    --sd-grid: rgba(148, 163, 184, 0.14);
+
+    --sd-teal: #14b8a6;
+    --sd-teal-text: #5eead4;
+    --sd-teal-bg: rgba(20, 184, 166, 0.12);
+    --sd-teal-border: rgba(20, 184, 166, 0.45);
+
+    --sd-indigo: #6366f1;
+    --sd-indigo-text: #a5b4fc;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.13);
+    --sd-indigo-border: rgba(99, 102, 241, 0.45);
+
+    margin: 1.75rem 0;
+  }
+
+  :global([data-theme='light']) .smart-diagram {
+    --sd-grid: rgba(100, 116, 139, 0.16);
+    --sd-teal: #0d9488;
+    --sd-teal-text: #0f766e;
+    --sd-teal-bg: rgba(20, 184, 166, 0.08);
+    --sd-teal-border: rgba(13, 148, 136, 0.42);
+    --sd-indigo: #4f46e5;
+    --sd-indigo-text: #4338ca;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.08);
+    --sd-indigo-border: rgba(79, 70, 229, 0.4);
+  }
+
+  .sd-frame {
+    border: 1px solid var(--sd-border);
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--sd-canvas);
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: var(--sl-font, system-ui, -apple-system, sans-serif);
+  }
+
+  .st-canvas {
+    fill: var(--sd-canvas);
+  }
+
+  .st-grid-dot {
+    fill: var(--sd-grid);
+  }
+
+  .st-guides line {
+    stroke: var(--sd-border);
+    stroke-width: 1;
+    stroke-dasharray: 2 5;
+    opacity: 0.6;
+  }
+
+  .st-pill-neutral {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .st-pill-txt-neutral {
+    fill: var(--sd-text-secondary);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+  }
+
+  .st-col-sub {
+    fill: var(--sd-text-muted);
+    font-size: 9.5px;
+    font-weight: 500;
+  }
+
+  .st-mono {
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  }
+
+  .st-bold {
+    font-weight: 600;
+  }
+
+  .st-mirror-line {
+    stroke: var(--sd-line);
+    stroke-width: 1.1;
+    stroke-dasharray: 3 3;
+    opacity: 0.7;
+  }
+
+  .st-mirror-pill {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .st-mirror-txt {
+    fill: var(--sd-text-muted);
+    font-size: 9.5px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+  }
+
+  .st-track-base-teal {
+    fill: none;
+    stroke: var(--sd-teal);
+    stroke-width: 1.5;
+    opacity: 0.25;
+  }
+
+  .st-track-flow-teal {
+    fill: none;
+    stroke: var(--sd-teal);
+    stroke-width: 1.75;
+    stroke-dasharray: 5 6;
+    animation: st-flow 1.8s linear infinite;
+  }
+
+  .st-track-base-indigo {
+    fill: none;
+    stroke: var(--sd-indigo);
+    stroke-width: 1.5;
+    opacity: 0.25;
+  }
+
+  .st-track-flow-indigo {
+    fill: none;
+    stroke: var(--sd-indigo);
+    stroke-width: 1.75;
+    stroke-dasharray: 5 6;
+    animation: st-flow 2.1s linear infinite;
+  }
+
+  .st-card-root {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1.25;
+  }
+
+  .st-bar-root {
+    fill: var(--sd-teal);
+  }
+
+  .st-eyebrow-root {
+    fill: var(--sd-text-muted);
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+  }
+
+  .st-card-teal {
+    fill: var(--sd-surface);
+    stroke: var(--sd-teal-border);
+    stroke-width: 1.15;
+  }
+
+  .st-card-leaf-teal {
+    fill: var(--sd-surface);
+    stroke: var(--sd-teal);
+    stroke-width: 1.4;
+  }
+
+  .st-card-indigo {
+    fill: var(--sd-surface);
+    stroke: var(--sd-indigo-border);
+    stroke-width: 1.15;
+  }
+
+  .st-card-leaf-indigo {
+    fill: var(--sd-surface);
+    stroke: var(--sd-indigo);
+    stroke-width: 1.4;
+  }
+
+  .st-node-mono {
+    fill: var(--sd-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+
+  .st-node-meta {
+    fill: var(--sd-text-muted);
+    font-size: 9.5px;
+  }
+
+  .st-txt-teal {
+    fill: var(--sd-teal-text);
+  }
+
+  .st-txt-indigo {
+    fill: var(--sd-indigo-text);
+  }
+
+  .st-fill-teal {
+    fill: var(--sd-teal);
+  }
+
+  .st-fill-indigo {
+    fill: var(--sd-indigo);
+  }
+
+  .st-port-teal {
+    fill: var(--sd-surface);
+    stroke: var(--sd-teal);
+    stroke-width: 1.5;
+  }
+
+  .st-port-indigo {
+    fill: var(--sd-surface);
+    stroke: var(--sd-indigo);
+    stroke-width: 1.5;
+  }
+
+  .st-branch-label-teal {
+    fill: var(--sd-teal-text);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+  }
+
+  .st-branch-label-indigo {
+    fill: var(--sd-indigo-text);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+  }
+
+  .st-sidecar-chip {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+    stroke-dasharray: 2.5 2;
+  }
+
+  .st-sidecar-txt {
+    fill: var(--sd-text-muted);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.5px;
+  }
+
+  .st-footer-bar {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1.1;
+  }
+
+  .st-pill-accent {
+    fill: var(--sd-teal-bg);
+    stroke: var(--sd-teal-border);
+    stroke-width: 1;
+  }
+
+  .st-pill-txt-accent {
+    fill: var(--sd-teal-text);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+  }
+
+  .st-footer-path {
+    fill: var(--sd-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .st-footer-sep {
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .st-legend-txt {
+    fill: var(--sd-text-secondary);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10px;
+  }
+
+  .st-dot-root-pulse,
+  .st-pulse-teal {
+    fill: var(--sd-teal);
+    opacity: 0.28;
+    animation: st-pulse 2.8s ease-in-out infinite;
+  }
+
+  .st-pulse-indigo {
+    fill: var(--sd-indigo);
+    opacity: 0.28;
+    animation: st-pulse 2.8s ease-in-out infinite 1.4s;
+  }
+
+  .sd-caption {
+    margin: 0.65rem 0 0;
+    padding: 0 0.25rem;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: var(--sd-text-muted);
+  }
+
+  @keyframes st-flow {
+    from {
+      stroke-dashoffset: 22;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes st-pulse {
+    0%,
+    100% {
+      opacity: 0.16;
+    }
+    50% {
+      opacity: 0.52;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .st-track-flow-teal,
+    .st-track-flow-indigo,
+    .st-dot-root-pulse,
+    .st-pulse-teal,
+    .st-pulse-indigo {
+      animation: none;
+    }
+  }
+</style>

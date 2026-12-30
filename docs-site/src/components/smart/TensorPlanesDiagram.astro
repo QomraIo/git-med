@@ -1,0 +1,578 @@
+---
+interface Props {
+  caption?: string;
+}
+
+const {
+  caption = 'SMART NIfTI (.nii.gz) mask tensor layouts: native 3D single-layer deterministic, +1D multi-layer deterministic with PL0 composite overlaps, and +1D probabilistic planes aligned for zero-copy PyTorch ingestion.',
+} = Astro.props;
+---
+
+<figure class="smart-diagram not-content">
+  <div class="sd-frame">
+    <svg
+      viewBox="0 0 920 444"
+      role="img"
+      aria-labelledby="tp-title tp-desc"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <title id="tp-title">SMART NIfTI Mask Tensor Layouts</title>
+      <desc id="tp-desc">
+        Isometric stacked-plane comparison of the three SMART NIfTI mask layouts: Single-layer Deterministic (X, Y, Z) with no +1D axis; Multi-layer Deterministic (X, Y, Z, L) along trailing axis -1 with Layer 0 tumor, Layer 1 white_matter, and PL0 composite overlap; and Probabilistic (X, Y, Z, P) along trailing axis -1 with one probability plane per label in layer order, matching zero-copy PyTorch (P, Z, Y, X) memory layout.
+      </desc>
+
+      <defs>
+        <pattern id="tp-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="1.5" cy="1.5" r="0.9" class="tp-grid-dot" />
+        </pattern>
+        <radialGradient id="tp-heat-teal" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.88" />
+          <stop offset="55%" stop-color="#14b8a6" stop-opacity="0.38" />
+          <stop offset="100%" stop-color="#14b8a6" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient id="tp-heat-indigo" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#6366f1" stop-opacity="0.88" />
+          <stop offset="55%" stop-color="#6366f1" stop-opacity="0.38" />
+          <stop offset="100%" stop-color="#6366f1" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient id="tp-heat-rose" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.86" />
+          <stop offset="55%" stop-color="#f43f5e" stop-opacity="0.36" />
+          <stop offset="100%" stop-color="#f43f5e" stop-opacity="0" />
+        </radialGradient>
+        <marker id="tp-arrow-muted" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+          <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" class="tp-fill-muted" />
+        </marker>
+      </defs>
+
+      <!-- Canvas -->
+      <rect x="0" y="0" width="920" height="444" rx="10" class="tp-canvas" />
+      <rect x="0" y="0" width="920" height="444" rx="10" fill="url(#tp-grid)" />
+
+      <!-- ================================================================ -->
+      <!-- PANEL 1: Single-layer Deterministic (X, Y, Z)                    -->
+      <!-- ================================================================ -->
+      <g class="tp-panel-1">
+        <rect x="20" y="20" width="282" height="346" rx="11" class="tp-card" />
+        <rect x="20" y="20" width="282" height="3.5" rx="1.75" class="tp-fill-teal" />
+
+        <rect x="34" y="36" width="114" height="19" rx="9.5" class="tp-badge-teal" />
+        <text x="91" y="48.5" text-anchor="middle" class="tp-micro-teal">1 · SINGLE-LAYER</text>
+        <text x="34" y="74" class="tp-card-title">Deterministic 3D</text>
+
+        <rect x="34" y="84" width="96" height="22" rx="5" class="tp-shape-pill" />
+        <text x="82" y="98.5" text-anchor="middle" class="tp-mono-sm tp-txt-teal">(X, Y, Z)</text>
+        <text x="140" y="98.5" class="tp-meta">native 3D · no +1D</text>
+
+        <!-- Isometric 3D Volume Stage -->
+        <rect x="34" y="116" width="254" height="150" rx="8" class="tp-stage" />
+
+        <g class="tp-slab-single">
+          <!-- Extruded sides -->
+          <polygon points="86,184 162,212 162,238 86,210" class="tp-slab-side-l" />
+          <polygon points="162,212 238,184 238,210 162,238" class="tp-slab-side-r" />
+          <!-- Top face -->
+          <polygon points="162,156 238,184 162,212 86,184" class="tp-slab-top-teal" />
+          <!-- Subtle internal voxel grid lines on top face -->
+          <line x1="124" y1="170" x2="200" y2="198" class="tp-plane-grid" />
+          <line x1="124" y1="198" x2="200" y2="170" class="tp-plane-grid" />
+          <!-- Mutually exclusive regions: 1 & 2 -->
+          <ellipse cx="141" cy="182" rx="19" ry="9" class="tp-region-teal" />
+          <text x="141" y="185.5" text-anchor="middle" class="tp-voxel-num">1</text>
+          <ellipse cx="184" cy="186" rx="16" ry="8" class="tp-region-indigo" />
+          <text x="184" y="189.5" text-anchor="middle" class="tp-voxel-num">2</text>
+        </g>
+
+        <!-- Axis hints -->
+        <text x="114" y="236" class="tp-axis-lbl">X</text>
+        <text x="208" y="236" class="tp-axis-lbl">Y</text>
+        <text x="247" y="203" class="tp-axis-lbl">Z</text>
+
+        <!-- Footer specs -->
+        <rect x="34" y="276" width="254" height="76" rx="8" class="tp-spec-box" />
+        <text x="46" y="296" class="tp-spec-lead">Mutually exclusive integer labels</text>
+        <text x="46" y="314" class="tp-mono-xs">0: bg · 1: liver · 2: spleen</text>
+        <text x="46" y="336" class="tp-meta">1 label ID per voxel · compact .nii.gz</text>
+      </g>
+
+      <!-- ================================================================ -->
+      <!-- PANEL 2: Multi-layer Deterministic (X, Y, Z, L)                  -->
+      <!-- ================================================================ -->
+      <g class="tp-panel-2">
+        <rect x="319" y="20" width="282" height="346" rx="11" class="tp-card" />
+        <rect x="319" y="20" width="282" height="3.5" rx="1.75" class="tp-fill-amber" />
+
+        <rect x="333" y="36" width="126" height="19" rx="9.5" class="tp-badge-indigo" />
+        <text x="396" y="48.5" text-anchor="middle" class="tp-micro-indigo">2 · MULTI-LAYER (+1D)</text>
+        <text x="333" y="74" class="tp-card-title">Deterministic +1D</text>
+
+        <rect x="333" y="84" width="112" height="22" rx="5" class="tp-shape-pill" />
+        <text x="389" y="98.5" text-anchor="middle" class="tp-mono-sm tp-txt-indigo">(X, Y, Z, L)</text>
+        <text x="454" y="98.5" class="tp-mono-xs tp-txt-muted">axis = -1</text>
+
+        <!-- Isometric Stacked Planes Stage -->
+        <rect x="333" y="116" width="254" height="150" rx="8" class="tp-stage" />
+
+        <!-- Vertical +1D trailing axis indicator -->
+        <line x1="354" y1="240" x2="354" y2="144" class="tp-axis-line" marker-end="url(#tp-arrow-muted)" />
+        <text x="354" y="136" text-anchor="middle" class="tp-axis-lbl">+L</text>
+
+        <!-- Layer 1 (Bottom): white_matter = 2 -->
+        <g class="tp-plane-l1">
+          <polygon points="396,222 468,246 468,251 396,227" class="tp-slab-side-l" />
+          <polygon points="468,246 540,222 540,227 468,251" class="tp-slab-side-r" />
+          <polygon points="468,198 540,222 468,246 396,222" class="tp-plane-indigo" />
+          <ellipse cx="472" cy="222" rx="28" ry="11" class="tp-region-indigo" />
+          <text x="485" y="225.5" text-anchor="middle" class="tp-voxel-num">2</text>
+          <text x="556" y="225" class="tp-layer-tag-indigo">L1</text>
+        </g>
+
+        <!-- Dashed vertical overlap projection -->
+        <line x1="464" y1="162" x2="464" y2="220" class="tp-overlap-ray" />
+        <line x1="476" y1="162" x2="476" y2="220" class="tp-overlap-ray" />
+
+        <!-- Layer 0 (Top): tumor = 1 -->
+        <g class="tp-plane-l0">
+          <polygon points="396,160 468,184 468,189 396,165" class="tp-slab-side-l" />
+          <polygon points="468,184 540,160 540,165 468,189" class="tp-slab-side-r" />
+          <polygon points="468,136 540,160 468,184 396,160" class="tp-plane-teal" />
+          <ellipse cx="464" cy="160" rx="21" ry="9" class="tp-region-teal" />
+          <!-- Overlap core highlight -->
+          <ellipse cx="470" cy="160" rx="9" ry="5" class="tp-region-amber" />
+          <text x="456" y="163.5" text-anchor="middle" class="tp-voxel-num">1</text>
+          <text x="556" y="163" class="tp-layer-tag-teal">L0</text>
+        </g>
+
+        <!-- Footer specs + PL0 Composite Badge -->
+        <rect x="333" y="276" width="254" height="76" rx="8" class="tp-spec-box" />
+        <text x="345" y="294" class="tp-mono-xs tp-txt-teal">{'L0: [1: tumor, 0: bg]'}</text>
+        <text x="345" y="311" class="tp-mono-xs tp-txt-indigo">{'L1: [2: white_matter, 0: bg]'}</text>
+        <rect x="343" y="320" width="234" height="24" rx="5" class="tp-pl0-badge" />
+        <text x="460" y="335.5" text-anchor="middle" class="tp-pl0-txt">PL0 composite: 1 and 2 → overlap</text>
+      </g>
+
+      <!-- ================================================================ -->
+      <!-- PANEL 3: Probabilistic (X, Y, Z, P)                              -->
+      <!-- ================================================================ -->
+      <g class="tp-panel-3">
+        <rect x="618" y="20" width="282" height="346" rx="11" class="tp-card" />
+        <rect x="618" y="20" width="282" height="3.5" rx="1.75" class="tp-fill-rose" />
+
+        <rect x="632" y="36" width="136" height="19" rx="9.5" class="tp-badge-rose" />
+        <text x="700" y="48.5" text-anchor="middle" class="tp-micro-rose">3 · PROBABILISTIC (+1D)</text>
+        <text x="632" y="74" class="tp-card-title">Probabilistic +1D</text>
+
+        <rect x="632" y="84" width="112" height="22" rx="5" class="tp-shape-pill" />
+        <text x="688" y="98.5" text-anchor="middle" class="tp-mono-sm tp-txt-rose">(X, Y, Z, P)</text>
+        <text x="753" y="98.5" class="tp-mono-xs tp-txt-muted">axis = -1</text>
+
+        <!-- Isometric Probability Planes Stage -->
+        <rect x="632" y="116" width="254" height="150" rx="8" class="tp-stage" />
+
+        <!-- Vertical +P trailing axis indicator -->
+        <line x1="653" y1="242" x2="653" y2="142" class="tp-axis-line" marker-end="url(#tp-arrow-muted)" />
+        <text x="653" y="134" text-anchor="middle" class="tp-axis-lbl">+P</text>
+
+        <!-- Plane P2 (Bottom, Rose) -->
+        <g class="tp-plane-p2">
+          <polygon points="767,208 839,230 767,252 695,230" class="tp-plane-rose" />
+          <ellipse cx="774" cy="230" rx="28" ry="11" fill="url(#tp-heat-rose)" />
+          <text x="854" y="233.5" class="tp-layer-tag-rose">P2</text>
+        </g>
+
+        <!-- Plane P1 (Middle, Indigo) -->
+        <g class="tp-plane-p1">
+          <polygon points="767,172 839,194 767,216 695,194" class="tp-plane-indigo" />
+          <ellipse cx="764" cy="194" rx="30" ry="12" fill="url(#tp-heat-indigo)" />
+          <text x="854" y="197.5" class="tp-layer-tag-indigo">P1</text>
+        </g>
+
+        <!-- Plane P0 (Top, Teal) -->
+        <g class="tp-plane-p0">
+          <polygon points="767,136 839,158 767,180 695,158" class="tp-plane-teal" />
+          <ellipse cx="762" cy="158" rx="26" ry="10.5" fill="url(#tp-heat-teal)" />
+          <text x="854" y="161.5" class="tp-layer-tag-teal">P0</text>
+        </g>
+
+        <!-- Footer specs -->
+        <rect x="632" y="276" width="254" height="76" rx="8" class="tp-spec-box" />
+        <text x="644" y="295" class="tp-spec-lead">1 plane per label in layer order</text>
+        <text x="644" y="313" class="tp-mono-xs">{'float ∈ [0.0, 1.0] per channel'}</text>
+        <text x="644" y="335" class="tp-meta">P0 tumor · P1 edema · P2 necrosis</text>
+      </g>
+
+      <!-- ================================================================ -->
+      <!-- ZERO-COPY PYTORCH CALLOUT STRIP                                  -->
+      <!-- ================================================================ -->
+      <g class="tp-zerocopy">
+        <rect x="20" y="380" width="880" height="46" rx="9" class="tp-banner" />
+        <rect x="34" y="392" width="128" height="22" rx="11" class="tp-badge-emerald" />
+        <text x="98" y="406.5" text-anchor="middle" class="tp-micro-emerald">ZERO-COPY INTEROP</text>
+
+        <text x="178" y="407" class="tp-banner-code">
+          NIfTI Fortran (X,Y,Z,P) = Zero-copy PyTorch (P,Z,Y,X)
+        </text>
+
+        <line x1="650" y1="391" x2="650" y2="415" class="tp-divider" />
+        <text x="774" y="406.5" text-anchor="middle" class="tp-banner-meta">
+          F-order ⇄ C-order · 0 bytes copied
+        </text>
+      </g>
+    </svg>
+  </div>
+  {caption && <figcaption class="sd-caption">{caption}</figcaption>}
+</figure>
+
+<style>
+  .smart-diagram {
+    --sd-canvas: var(--sl-color-bg-nav, #181b22);
+    --sd-surface: var(--sl-color-bg, #111318);
+    --sd-border: var(--sl-color-gray-5, #334155);
+    --sd-line: var(--sl-color-gray-4, #64748b);
+    --sd-text: var(--sl-color-white, #f1f5f9);
+    --sd-text-secondary: var(--sl-color-gray-2, #cbd5e1);
+    --sd-text-muted: var(--sl-color-gray-3, #94a3b8);
+    --sd-grid: rgba(148, 163, 184, 0.14);
+
+    --sd-teal: #14b8a6;
+    --sd-teal-text: #5eead4;
+    --sd-teal-bg: rgba(20, 184, 166, 0.14);
+    --sd-teal-border: rgba(20, 184, 166, 0.5);
+
+    --sd-indigo: #6366f1;
+    --sd-indigo-text: #a5b4fc;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.14);
+    --sd-indigo-border: rgba(99, 102, 241, 0.5);
+
+    --sd-amber: #f59e0b;
+    --sd-amber-text: #fcd34d;
+    --sd-amber-bg: rgba(245, 158, 11, 0.15);
+    --sd-amber-border: rgba(245, 158, 11, 0.52);
+
+    --sd-emerald: #10b981;
+    --sd-emerald-text: #6ee7b7;
+    --sd-emerald-bg: rgba(16, 185, 129, 0.13);
+    --sd-emerald-border: rgba(16, 185, 129, 0.45);
+
+    --sd-rose: #f43f5e;
+    --sd-rose-text: #fda4af;
+    --sd-rose-bg: rgba(244, 63, 94, 0.13);
+    --sd-rose-border: rgba(244, 63, 94, 0.48);
+
+    margin: 1.75rem 0;
+  }
+
+  :global([data-theme='light']) .smart-diagram {
+    --sd-grid: rgba(100, 116, 139, 0.16);
+    --sd-teal: #0d9488;
+    --sd-teal-text: #0f766e;
+    --sd-teal-bg: rgba(20, 184, 166, 0.1);
+    --sd-teal-border: rgba(13, 148, 136, 0.45);
+    --sd-indigo: #4f46e5;
+    --sd-indigo-text: #4338ca;
+    --sd-indigo-bg: rgba(99, 102, 241, 0.09);
+    --sd-indigo-border: rgba(79, 70, 229, 0.42);
+    --sd-amber: #d97706;
+    --sd-amber-text: #b45309;
+    --sd-amber-bg: rgba(245, 158, 11, 0.11);
+    --sd-amber-border: rgba(217, 119, 6, 0.45);
+    --sd-emerald: #059669;
+    --sd-emerald-text: #047857;
+    --sd-emerald-bg: rgba(16, 185, 129, 0.09);
+    --sd-emerald-border: rgba(5, 150, 105, 0.44);
+    --sd-rose: #e11d48;
+    --sd-rose-text: #be123c;
+    --sd-rose-bg: rgba(244, 63, 94, 0.09);
+    --sd-rose-border: rgba(225, 29, 72, 0.42);
+  }
+
+  .sd-frame {
+    border: 1px solid var(--sd-border);
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--sd-canvas);
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: var(--sl-font, system-ui, -apple-system, sans-serif);
+  }
+
+  .tp-canvas { fill: var(--sd-canvas); }
+  .tp-grid-dot { fill: var(--sd-grid); }
+
+  .tp-card {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1.15;
+  }
+
+  .tp-card-title {
+    fill: var(--sd-text);
+    font-size: 13.5px;
+    font-weight: 700;
+  }
+
+  .tp-fill-teal { fill: var(--sd-teal); }
+  .tp-fill-amber { fill: var(--sd-amber); }
+  .tp-fill-rose { fill: var(--sd-rose); }
+  .tp-fill-muted { fill: var(--sd-line); }
+
+  .tp-txt-teal { fill: var(--sd-teal-text); }
+  .tp-txt-indigo { fill: var(--sd-indigo-text); }
+  .tp-txt-rose { fill: var(--sd-rose-text); }
+  .tp-txt-muted { fill: var(--sd-text-muted); }
+
+  .tp-badge-teal { fill: var(--sd-teal-bg); stroke: var(--sd-teal-border); stroke-width: 1; }
+  .tp-badge-indigo { fill: var(--sd-indigo-bg); stroke: var(--sd-indigo-border); stroke-width: 1; }
+  .tp-badge-rose { fill: var(--sd-rose-bg); stroke: var(--sd-rose-border); stroke-width: 1; }
+  .tp-badge-emerald { fill: var(--sd-emerald-bg); stroke: var(--sd-emerald-border); stroke-width: 1; }
+
+  .tp-micro-teal { fill: var(--sd-teal-text); font-size: 8.6px; font-weight: 700; letter-spacing: 0.07em; }
+  .tp-micro-indigo { fill: var(--sd-indigo-text); font-size: 8.6px; font-weight: 700; letter-spacing: 0.07em; }
+  .tp-micro-rose { fill: var(--sd-rose-text); font-size: 8.6px; font-weight: 700; letter-spacing: 0.07em; }
+  .tp-micro-emerald { fill: var(--sd-emerald-text); font-size: 8.8px; font-weight: 700; letter-spacing: 0.07em; }
+
+  .tp-shape-pill {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .tp-mono-sm {
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .tp-mono-xs {
+    fill: var(--sd-text-secondary);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.8px;
+    font-weight: 500;
+  }
+
+  .tp-meta {
+    fill: var(--sd-text-muted);
+    font-size: 9.8px;
+  }
+
+  .tp-stage {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .tp-slab-side-l {
+    fill: var(--sd-surface);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+    opacity: 0.92;
+  }
+
+  .tp-slab-side-r {
+    fill: var(--sd-border);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+    opacity: 0.55;
+  }
+
+  .tp-slab-top-teal,
+  .tp-plane-teal {
+    fill: var(--sd-teal-bg);
+    stroke: var(--sd-teal);
+    stroke-width: 1.3;
+  }
+
+  .tp-plane-indigo {
+    fill: var(--sd-indigo-bg);
+    stroke: var(--sd-indigo);
+    stroke-width: 1.3;
+  }
+
+  .tp-plane-rose {
+    fill: var(--sd-rose-bg);
+    stroke: var(--sd-rose);
+    stroke-width: 1.3;
+  }
+
+  .tp-plane-grid {
+    stroke: var(--sd-teal);
+    stroke-width: 0.75;
+    stroke-dasharray: 2 3;
+    opacity: 0.35;
+  }
+
+  .tp-region-teal {
+    fill: var(--sd-teal);
+    fill-opacity: 0.52;
+    stroke: var(--sd-teal);
+    stroke-width: 1.2;
+  }
+
+  .tp-region-indigo {
+    fill: var(--sd-indigo);
+    fill-opacity: 0.5;
+    stroke: var(--sd-indigo);
+    stroke-width: 1.2;
+  }
+
+  .tp-region-amber {
+    fill: var(--sd-amber);
+    fill-opacity: 0.85;
+    stroke: var(--sd-surface);
+    stroke-width: 1;
+  }
+
+  .tp-voxel-num {
+    fill: #ffffff;
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .tp-axis-line {
+    stroke: var(--sd-line);
+    stroke-width: 1.3;
+  }
+
+  .tp-axis-lbl {
+    fill: var(--sd-text-muted);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.5px;
+    font-weight: 700;
+  }
+
+  .tp-layer-tag-teal {
+    fill: var(--sd-teal-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .tp-layer-tag-indigo {
+    fill: var(--sd-indigo-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .tp-layer-tag-rose {
+    fill: var(--sd-rose-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .tp-overlap-ray {
+    stroke: var(--sd-amber);
+    stroke-width: 1.3;
+    stroke-dasharray: 3 3;
+    animation: tp-ray 1.8s linear infinite;
+  }
+
+  .tp-spec-box {
+    fill: var(--sd-canvas);
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .tp-spec-lead {
+    fill: var(--sd-text);
+    font-size: 10.6px;
+    font-weight: 600;
+  }
+
+  .tp-pl0-badge {
+    fill: var(--sd-amber-bg);
+    stroke: var(--sd-amber-border);
+    stroke-width: 1;
+  }
+
+  .tp-pl0-txt {
+    fill: var(--sd-amber-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 9.6px;
+    font-weight: 700;
+  }
+
+  .tp-banner {
+    fill: var(--sd-surface);
+    stroke: var(--sd-emerald-border);
+    stroke-width: 1.25;
+  }
+
+  .tp-banner-code {
+    fill: var(--sd-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .tp-divider {
+    stroke: var(--sd-border);
+    stroke-width: 1;
+  }
+
+  .tp-banner-meta {
+    fill: var(--sd-emerald-text);
+    font-family: var(--sl-font-system-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.2px;
+    font-weight: 600;
+  }
+
+  .tp-plane-l0 {
+    animation: tp-float 4.2s ease-in-out infinite;
+  }
+
+  .tp-plane-p0 {
+    animation: tp-float 4.5s ease-in-out infinite;
+  }
+
+  .tp-plane-p1 {
+    animation: tp-float 4.5s ease-in-out infinite 0.5s;
+  }
+
+  .tp-plane-p2 {
+    animation: tp-float 4.5s ease-in-out infinite 1s;
+  }
+
+  .sd-caption {
+    margin: 0.65rem 0 0;
+    padding: 0 0.25rem;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: var(--sd-text-muted);
+  }
+
+  @keyframes tp-float {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-2.5px);
+    }
+  }
+
+  @keyframes tp-ray {
+    from {
+      stroke-dashoffset: 12;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tp-plane-l0,
+    .tp-plane-p0,
+    .tp-plane-p1,
+    .tp-plane-p2,
+    .tp-overlap-ray {
+      animation: none;
+    }
+  }
+</style>
