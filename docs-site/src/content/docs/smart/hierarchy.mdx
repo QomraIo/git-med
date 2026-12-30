@@ -35,10 +35,11 @@ Here is how a real multi-modal repository looks on disk with acquired MRI volume
 <FileTree>
 
 - **smart.json** L0 root manifest (smart_version: 0.1.0-rc)
-- _meta.json Optional L0 repository metadata
+- _meta.json Optional L0 open repository metadata
+- _restricted_meta.json Optional L0 approval-gated metadata (never inherited into data/open/)
 - **data/** L1 task: primary imaging & reference streams
-  - **open/** L2 source: self-contained de-identified view
-    - _meta.json Open-view metadata (no inheritance from parent)
+  - **open/** L2 source: de-identified open view (inherits L0 & data/ _meta.json only)
+    - _meta.json Open-view metadata overrides (no inheritance from sibling data/*)
     - 550e8400-e29b-41d4-a716-446655440000/ L3 subject UUIDv4
       - study-2026-01/ L4 study
         - t1ce/ L5 series
@@ -126,7 +127,7 @@ Under `data/`, `{source}` names the **data stream** using lowercase names with n
 
 | Source under `data/` | Role |
 | :--- | :--- |
-| `open` | De-identified view safe for external collaborators; default `git-med` authorization places private `data/*` behind approval while `data/open/` remains self-contained. |
+| `open` | De-identified view safe for external collaborators; inherits open `_meta.json` from `L0` and `data/`, while default `git-med` authorization gates private `data/*` streams and `_restricted_meta.json` behind approval. |
 | `raw` | Primary clinical or research imaging acquisitions (`.nii.gz` for volumetric radiology; native formats for WSI/2D RGB; DICOM round-tripped via `git-med`). |
 | `atlas` | Anatomical reference templates and parcellation atlases (global or per-subject). |
 | `stimuli` | Behavioral, fMRI, or experimental stimulus files (global or per-subject). |
@@ -160,7 +161,7 @@ Under `data/`, `{source}` names the **data stream** using lowercase names with n
 
 </FileTree>
 
-See [Self-Contained `data/open/`](/git-med/smart/relations-and-metadata/#self-contained-dataopen) for how SMART prevents private metadata and NIfTI headers from leaking into `data/open/`.
+See [`data/open/` and Restricted Metadata](/git-med/smart/relations-and-metadata/#dataopen-and-restricted-metadata-_restricted_metajson) for how SMART separates `_meta.json` from `_restricted_meta.json` and scrubs NIfTI headers in `data/open/`.
 
   </TabItem>
   <TabItem label="Models & Annotators">
@@ -297,7 +298,7 @@ How SMART inherits JSON metadata down this tree — and automatically links file
 <CardGrid>
   <Card title="Metadata, Sidecars & Cross-Level Relations" icon="document">
 
-Learn how `_meta.json`, self-contained `data/open/`, implicit relation scoping, and explicit `.relations.json` work together. [Read the guide →](/git-med/smart/relations-and-metadata/)
+Learn how `_meta.json`, `_restricted_meta.json`, `data/open/` boundaries, implicit relation scoping, and explicit `.relations.json` work together. [Read the guide →](/git-med/smart/relations-and-metadata/)
 
   </Card>
   <Card title="Segmentation & Harmonization" icon="puzzle">

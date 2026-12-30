@@ -1,6 +1,6 @@
 ---
 title: Metadata, Sidecars & Cross-Level Relations
-description: How SMART attaches JSON metadata, enforces a self-contained data/open boundary, and resolves implicit and explicit cross-level file relations.
+description: How SMART attaches JSON metadata (_meta.json and _restricted_meta.json), protects data/open boundaries, and resolves implicit and explicit cross-level file relations.
 sidebar:
   label: Metadata, Sidecars & Relations
   order: 4
@@ -20,7 +20,8 @@ Every metadata and relation file in SMART is plain `.json` — diff-friendly in 
 | File | Allowed Levels | Purpose |
 | :--- | :--- | :--- |
 | `smart.json` | `L0` (repo root) | Declares the repository standard version: `{"smart_version": "0.1.0-rc"}`. |
-| `_meta.json` | `L0`–`L5` (any folder) | Visible directory metadata; cascades downward (deeper overrides shallower). |
+| `_meta.json` | `L0`–`L5` (any folder) | Open directory metadata; cascades downward (deeper overrides shallower), including into `data/open/`. |
+| `_restricted_meta.json` | `L0`–`L5` (any folder) | Gated private directory metadata; cascades downward only for callers with proper approval and never into `data/open/`. |
 | `<exact_filename>.meta.json` | `L3`–`L6` (file or atomic dir) | Per-file metadata sidecar appended to the **exact full filename**. |
 | `<exact_filename>.relations.json` | `L3`–`L6` (file or atomic dir) | Explicit relation override appended to the **exact full filename**. |
 
@@ -117,19 +118,19 @@ Notice how `qc_status` cleanly updated from `"pending"` to `"verified"` while in
   </TabItem>
 </Tabs>
 
-## Self-Contained `data/open/`
+## `data/open/` and Restricted Metadata (`_restricted_meta.json`)
 
-Clinical repositories routinely store internal study identifiers or institutional notes in `L0` `_meta.json` or `data/_meta.json`, while keeping full clinical scans in `data/raw/` gated behind `git-med` approval. If `data/open/` inherited parent metadata automatically, private context could silently leak into an external share.
+Clinical repositories often share open study descriptions in `L0` `_meta.json` or `data/_meta.json` while keeping private clinical notes, institutional identifiers, and full clinical scans in `data/raw/` gated behind `git-med` approval.
 
-SMART therefore enforces a hard boundary around `data/open/`:
+SMART separates open and private metadata cleanly so `data/open/` can inherit shared repository metadata without exposing restricted context:
 
-1. **Zero outside metadata inheritance:** `data/open/` is completely **self-contained**. It **never** inherits private clinical `_meta.json` from `L0`, `data/`, or any sibling `data/*` folder (such as `data/raw/`). Inheritance inside the open view starts fresh at `data/open/_meta.json`.
+1. **Open vs. restricted directory metadata:** Place open-safe repository metadata in `_meta.json` and access-controlled clinical/private metadata in `_restricted_meta.json` (at any level `L0`–`L5`). Directories and files under `data/open/` inherit `_meta.json` from `L0` and `data/`, **never** inherit `_restricted_meta.json`, and **never** inherit metadata from sibling `data/*` folders (such as `data/raw/`).
 2. **Scrubbed NIfTI free-text headers:** NIfTI volumes placed in `data/open/` have their free-text header fields (`descrip`, `aux_file`, and `db_name`) scrubbed so patient details or clinical free-text cannot leak inside binary image headers.
-3. **Clean authorization boundary:** Combined with default `git-med` authorization — which puts private `data/*` streams behind approval — external collaborators can safely work with `data/open/` without exposure to restricted clinical metadata.
+3. **Approval-gated private access:** Combined with default `git-med` authorization — which gates private `data/*` streams and `_restricted_meta.json` behind approval — external collaborators only see open metadata and `data/open/` until proper approval is granted.
 
-<Aside type="caution" title="Do not rely on parent _meta.json inside data/open/">
+<Aside type="caution" title="Keep private context in _restricted_meta.json">
 
-Any metadata intended for external users of `data/open/` must be declared explicitly inside `data/open/_meta.json` or deeper files within `data/open/`. Parent metadata from `L0` or `data/` is deliberately ignored.
+Because `data/open/` inherits `_meta.json` from `L0` and `data/`, never put private clinical notes, MRNs, or unapproved institutional identifiers in `L0` or `data/` `_meta.json`. Put them in `_restricted_meta.json` (or under an approval-gated `data/*` source such as `data/raw/`).
 
 </Aside>
 

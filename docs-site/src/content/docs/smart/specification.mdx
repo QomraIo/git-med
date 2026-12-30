@@ -23,6 +23,7 @@ root_manifest  := "smart.json"
 subject_scoped := task "/" source "/" subject_uuid [ "/" study [ "/" series ] ] "/" instance
 global_asset   := "data/" ( "atlas" | "stimuli" ) "/" non_uuid_seg "/" path_tail
 dir_meta       := [ dir_prefix "/" ] "_meta.json"
+dir_restr_meta := [ dir_prefix "/" ] "_restricted_meta.json"
 file_meta      := exact_payload_path ".meta.json"
 file_relations := exact_payload_path ".relations.json"
 seg_schema     := "segmentation/" ( "segmentation_keys.json" | "segmentation_keys_" short_id ".json" )
@@ -51,14 +52,15 @@ segment        := [A-Za-z0-9_.-]+      ; non-empty, no whitespace, no "/"
 | Filename / Pattern | Scope | Normative Purpose |
 | :--- | :--- | :--- |
 | `smart.json` | `L0` (repo root) | Minimal root manifest (`{"smart_version": "0.1.0-rc"}`, optional descriptive fields). |
-| `_meta.json` | `L0`–`L5` (any directory) | Visible directory metadata; deeper overrides shallower. Carries optional `"target_sources"`, `"exclude_sources"`, `"assisted_by"`, and lossless DICOM Patient/Study/Series tags. |
+| `_meta.json` | `L0`–`L5` (any directory) | Open/inheritable directory metadata; deeper overrides shallower. Carries optional `"target_sources"`, `"exclude_sources"`, `"assisted_by"`, and open-safe descriptive metadata. |
+| `_restricted_meta.json` | `L0`–`L5` (any directory) | Access-controlled directory metadata requiring approval; deeper overrides shallower for authorized callers, and MUST NEVER be exposed to unapproved users or inherited into `data/open/`. Carries private clinical notes, institutional identifiers, and lossless DICOM Patient/Study/Series tags. |
 | `<exact_filename>.meta.json` | `L3`–`L6` (file or atomic dir) | File-level metadata sidecar appended to exact full filename (never stripping `.gz`/`.nii`). Carries DICOM Instance tags and `(origin_commit, path)` → `SOPInstanceUID` mapping. |
 | `<exact_filename>.relations.json` | `L3`–`L6` or `segmentation_keys` | Explicit relation override appended to exact full filename. |
 | `segmentation_keys.json` | `segmentation/` (`L1`) | Primary segmentation label schema for single-schema datasets. |
 | `segmentation_keys_<short_id>.json` | `segmentation/` (`L1`) | Per-source schema in multi-schema or mixed datasets; embeds `"provenance": "repo_spec@branch#commit"`. |
 | `segmentation_keys_<short_id>.resolution.json` | `segmentation/` (`L1`) | Flat `{"old_key": "new_key"}` downstream harmonization map. |
 
-- **Self-Contained `data/open/`:** Directories and files under `data/open/` MUST NOT inherit `_meta.json` from `L0`, `data/`, or sibling `data/*` folders.
+- **`data/open/` Metadata Boundary:** Directories and files under `data/open/` inherit open `_meta.json` from `L0` and `data/`, MUST NOT inherit `_restricted_meta.json` from any level, and MUST NOT inherit `_meta.json` from sibling `data/*` folders.
 
 ---
 
