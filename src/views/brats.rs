@@ -3,22 +3,22 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::codecs::nifti::{NiftiVersion, NiftiVolume};
+use crate::codecs::nifti::{NiftiVersion, NiftiVolume, read_nifti_header};
 use crate::smart::meta::resolve_effective_meta_on_disk;
 use crate::smart::schema::{
-    is_nifti_gz, is_uncompressed_nifti, parse_payload_coordinates, subject_label_to_uuid_v4,
-    SmartManifest,
+    SmartManifest, is_nifti_gz, is_uncompressed_nifti, parse_payload_coordinates,
+    subject_label_to_uuid_v4,
 };
 use crate::smart::segmentation::SegmentationKeys;
 use crate::smart::{ComplianceReport, ComplianceViolation};
-use crate::storage::tree::TreeNode;
 use crate::storage::RepoLayout;
+use crate::storage::tree::TreeNode;
 use crate::views::bids::BidsStandard;
-use crate::views::dicom::{make_ephemeral_stage, DicomStandard};
+use crate::views::dicom::{DicomStandard, make_ephemeral_stage};
 use crate::views::projection::project_brats_tree;
 use crate::views::traits::{
-    collect_workspace_files, copy_dir_recursive, ConversionReport, ConvertContext,
-    InternalStandard, InternalViewStandard, ProjectedEntry, Standard, StandardId,
+    ConversionReport, ConvertContext, InternalStandard, InternalViewStandard, ProjectedEntry,
+    Standard, StandardId, collect_workspace_files, copy_dir_recursive,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,12 +75,11 @@ impl BratsModality {
 pub fn parse_brats_filename(fname: &str) -> Option<(String, char, BratsModality, bool)> {
     let stem = fname.strip_suffix(".nii.gz")?;
     for sep in ['-', '_'] {
-        if let Some((prefix, tok)) = stem.rsplit_once(sep) {
-            if !prefix.is_empty() {
-                if let Some((m, modern)) = BratsModality::parse_token(tok) {
-                    return Some((prefix.to_string(), sep, m, modern));
-                }
-            }
+        if let Some((prefix, tok)) = stem.rsplit_once(sep)
+            && !prefix.is_empty()
+            && let Some((m, modern)) = BratsModality::parse_token(tok)
+        {
+            return Some((prefix.to_string(), sep, m, modern));
         }
     }
     None
@@ -131,7 +130,10 @@ impl Standard for BratsStandard {
                 continue;
             }
             let fname = abs.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(fname, "README.md" | "LICENSE" | ".gitignore") || fname.ends_with(".csv") || fname.ends_with(".json") {
+            if matches!(fname, "README.md" | "LICENSE" | ".gitignore")
+                || fname.ends_with(".csv")
+                || fname.ends_with(".json")
+            {
                 continue;
             }
             if is_uncompressed_nifti(fname) {
@@ -157,65 +159,36 @@ impl Standard for BratsStandard {
             }
             let segs: Vec<&str> = rel_s.split('/').collect();
             if segs.len() < 2 || segs.len() > 3 {
-                violations.push(
-                    ComplianceViolation::new(
-                        "BRATS_INVALID_DEPTH",
-                        rel,
-                        "BraTS Hierarchy",
-                        "BraTS files must reside at '<case>/<case>[-_]<mod>.nii.gz' or '<subject>/<study>/<case>[-_]<mod>.nii.gz'",
-                    ),
-                );
+                violations.push(ComplianceViolation::new(
+                    "BRATS_INVALID_DEPTH",
+                    rel,
+                    "BraTS Hierarchy",
+                    "BraTS files must reside at '<case>/<case>[-_]<mod>.nii.gz' or '<subject>/<study>/<case>[-_]<mod>.nii.gz'",
+                ));
                 continue;
             }
             let Some((_, _, modality, _)) = parse_brats_filename(fname) else {
-                violations.push(
-                    ComplianceViolation::new(
-                        "BRATS_INVALID_SUFFIX",
-                        rel,
-                        "BraTS Naming",
-                        format!(
-                            "filename '{fname}' does not end in a valid BraTS modality suffix (t1n/t1c/t2w/t2f/seg or t1/t1ce/t2/flair/seg)"
-                        ),
+                violations.push(ComplianceViolation::new(
+                    "BRATS_INVALID_SUFFIX",
+                    rel,
+                    "BraTS Naming",
+                    format!(
+                        "filename '{fname}' does not end in a valid BraTS modality suffix (t1n/t1c/t2w/t2f/seg or t1/t1ce/t2/flair/seg)"
                     ),
-                );
+                ));
                 continue;
             };
 
             nifti_count += 1;
-            match NiftiVolume::read_from_path(&abs) {
-                Ok(vol) => {
-                    if vol.dims.len() < 3 {
-                        violations.push(ComplianceViolation::new(
-                            "BRATS_NOT_3D",
-                            rel,
-                            "BraTS Geometry",
-                            format!("BraTS volume must be at least 3D (got {:?})", vol.dims),
-                        ));
-                        continue;
-                    }
-                    let spatial = vol.dims[..3].to_vec();
-                    let case_dir = rel.parent().unwrap_or(Path::new("")).to_path_buf();
-                    if let Some(prev) = case_dims.get(&case_dir) {
-                        if *prev != spatial {
-                            violations.push(ComplianceViolation::new(
-                                "BRATS_SHAPE_MISMATCH",
-                                rel,
-                                "BraTS Geometry",
-                                format!(
-                                    "spatial dimensions {:?} do not match sibling modality dimensions {:?} in case '{}'",
-                                    spatial,
-                                    prev,
-                                    case_dir.display()
-                                ),
-                            ));
-                        }
-                    } else {
-                        case_dims.insert(case_dir, spatial);
-                    }
-                    if modality == BratsModality::Seg {
-                        // Reject negative values or non-integer float labels in BraTS `_seg`
+            // For non-seg volumes, stream ONLY the 540-byte NIfTI header instead of loading full voxel arrays into RAM (H-11)
+            let dims = if modality == BratsModality::Seg {
+                match NiftiVolume::read_from_path(&abs) {
+                    Ok(vol) => {
                         let vals = vol.to_f64_voxels(true);
-                        if vals.iter().any(|&v| !v.is_finite() || v < 0.0 || (v - v.round()).abs() > 1e-4) {
+                        if vals
+                            .iter()
+                            .any(|&v| !v.is_finite() || v < 0.0 || (v - v.round()).abs() > 1e-4)
+                        {
                             violations.push(ComplianceViolation::new(
                                 "BRATS_INVALID_SEG_LABELS",
                                 rel,
@@ -223,14 +196,60 @@ impl Standard for BratsStandard {
                                 "BraTS segmentation mask contains negative or non-integer label values",
                             ));
                         }
+                        vol.dims
+                    }
+                    Err(e) => {
+                        violations.push(ComplianceViolation::new(
+                            "BRATS_CORRUPT_NIFTI",
+                            rel,
+                            "BraTS NIfTI",
+                            format!("failed to parse NIfTI volume: {e}"),
+                        ));
+                        continue;
                     }
                 }
-                Err(e) => violations.push(ComplianceViolation::new(
-                    "BRATS_CORRUPT_NIFTI",
+            } else {
+                match read_nifti_header(&abs) {
+                    Ok(hdr) => hdr.dims,
+                    Err(e) => {
+                        violations.push(ComplianceViolation::new(
+                            "BRATS_CORRUPT_NIFTI",
+                            rel,
+                            "BraTS NIfTI",
+                            format!("failed to parse NIfTI header: {e}"),
+                        ));
+                        continue;
+                    }
+                }
+            };
+
+            if dims.len() < 3 {
+                violations.push(ComplianceViolation::new(
+                    "BRATS_NOT_3D",
                     rel,
-                    "BraTS NIfTI",
-                    format!("failed to parse NIfTI volume: {e}"),
-                )),
+                    "BraTS Geometry",
+                    format!("BraTS volume must be at least 3D (got {:?})", dims),
+                ));
+                continue;
+            }
+            let spatial = dims[..3].to_vec();
+            let case_dir = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+            if let Some(prev) = case_dims.get(&case_dir) {
+                if *prev != spatial {
+                    violations.push(ComplianceViolation::new(
+                        "BRATS_SHAPE_MISMATCH",
+                        rel,
+                        "BraTS Geometry",
+                        format!(
+                            "spatial dimensions {:?} do not match sibling modality dimensions {:?} in case '{}'",
+                            spatial,
+                            prev,
+                            case_dir.display()
+                        ),
+                    ));
+                }
+            } else {
+                case_dims.insert(case_dir, spatial);
             }
         }
 
@@ -271,7 +290,6 @@ impl Standard for BratsStandard {
         let mut has_seg = false;
         let mut wrote_subject_meta: BTreeSet<(String, String, String)> = BTreeSet::new();
 
-        // First scan to detect convention (modern vs legacy, separator, ET label 3 vs 4)
         for abs in &files {
             let fname = abs.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if let Some((_, sep, modality, modern)) = parse_brats_filename(fname) {
@@ -291,7 +309,6 @@ impl Standard for BratsStandard {
             }
         }
 
-        // Write `smart.json` and root `_meta.json` recording the dataset's BraTS convention
         fs::write(
             dst_smart_dir.join("smart.json"),
             SmartManifest::default()
@@ -310,15 +327,15 @@ impl Standard for BratsStandard {
                 "enhancing_tumor_label": detected_et_label
             }),
         );
-        fs::write(
-            dst_smart_dir.join("_meta.json"),
-            serde_json::to_vec_pretty(&Value::Object(root_meta)).unwrap(),
-        )
-        .map_err(|e| e.to_string())?;
+        let root_meta_bytes =
+            serde_json::to_vec_pretty(&Value::Object(root_meta)).map_err(|e| e.to_string())?;
+        fs::write(dst_smart_dir.join("_meta.json"), root_meta_bytes).map_err(|e| e.to_string())?;
         written += 1;
 
         for abs in &files {
-            let Ok(rel) = abs.strip_prefix(src_dir) else { continue };
+            let Ok(rel) = abs.strip_prefix(src_dir) else {
+                continue;
+            };
             let rel_s = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
@@ -347,20 +364,30 @@ impl Standard for BratsStandard {
             let series_dir = subj_dir.join(&study_label).join(series_name);
             fs::create_dir_all(&series_dir).map_err(|e| e.to_string())?;
 
-            if wrote_subject_meta.insert((task.to_string(), source.to_string(), subject_uuid.clone())) {
+            if wrote_subject_meta.insert((
+                task.to_string(),
+                source.to_string(),
+                subject_uuid.clone(),
+            )) {
                 let mut sm = Map::new();
-                sm.insert("brats_subject_id".to_string(), Value::String(subj_label.clone()));
-                sm.insert("brats_case_prefix".to_string(), Value::String(case_prefix.clone()));
-                sm.insert("brats_has_study_dir".to_string(), Value::Bool(segs.len() == 3));
-                fs::write(
-                    subj_dir.join("_meta.json"),
-                    serde_json::to_vec_pretty(&Value::Object(sm)).unwrap(),
-                )
-                .map_err(|e| e.to_string())?;
+                sm.insert(
+                    "brats_subject_id".to_string(),
+                    Value::String(subj_label.clone()),
+                );
+                sm.insert(
+                    "brats_case_prefix".to_string(),
+                    Value::String(case_prefix.clone()),
+                );
+                sm.insert(
+                    "brats_has_study_dir".to_string(),
+                    Value::Bool(segs.len() == 3),
+                );
+                let sm_bytes =
+                    serde_json::to_vec_pretty(&Value::Object(sm)).map_err(|e| e.to_string())?;
+                fs::write(subj_dir.join("_meta.json"), sm_bytes).map_err(|e| e.to_string())?;
                 written += 1;
             }
 
-            // Preserve uploaded NIfTI version verbatim; scrub PHI headers under `data/open/`
             let mut vol = NiftiVolume::read_from_path(abs).map_err(|e| e.to_string())?;
             if task == "data" && source == "open" {
                 vol.scrub_phi_headers();
@@ -375,27 +402,33 @@ impl Standard for BratsStandard {
                 "brats_modality".to_string(),
                 Value::String(modality.smart_series_name().to_string()),
             );
-            fmeta.insert("brats_original_filename".to_string(), Value::String(fname.to_string()));
-            fmeta.insert("brats_separator".to_string(), Value::String(sep.to_string()));
+            fmeta.insert(
+                "brats_original_filename".to_string(),
+                Value::String(fname.to_string()),
+            );
+            fmeta.insert(
+                "brats_separator".to_string(),
+                Value::String(sep.to_string()),
+            );
             fmeta.insert("Modality".to_string(), Value::String("MR".to_string()));
             fmeta.insert(
                 "SeriesDescription".to_string(),
                 Value::String(modality.smart_series_name().to_uppercase()),
             );
-            fs::write(
-                series_dir.join(format!("{fname}.meta.json")),
-                serde_json::to_vec_pretty(&Value::Object(fmeta)).unwrap(),
-            )
-            .map_err(|e| e.to_string())?;
+            let fm_bytes =
+                serde_json::to_vec_pretty(&Value::Object(fmeta)).map_err(|e| e.to_string())?;
+            fs::write(series_dir.join(format!("{fname}.meta.json")), fm_bytes)
+                .map_err(|e| e.to_string())?;
             written += 1;
         }
 
         if has_seg {
             let sk = SegmentationKeys::brats_default(detected_et_label);
             fs::create_dir_all(dst_smart_dir.join("segmentation")).map_err(|e| e.to_string())?;
+            let sk_bytes = serde_json::to_vec_pretty(&sk).map_err(|e| e.to_string())?;
             fs::write(
                 dst_smart_dir.join("segmentation/segmentation_keys.json"),
-                serde_json::to_vec_pretty(&sk).unwrap(),
+                sk_bytes,
             )
             .map_err(|e| e.to_string())?;
             written += 1;
@@ -412,9 +445,7 @@ impl Standard for BratsStandard {
 
     /// SMART -> BraTS:
     /// **NEVER modifies any `_meta.json` / `.meta.json` / `segmentation_keys.json`**.
-    /// Reads the BraTS convention (modern vs legacy, separator, case ID) directly from the metadata files,
-    /// falling back to BraTS 2023+ naming (`<case>/<case>-{t1n,t1c,t2w,t2f,seg}.nii.gz`) only for
-    /// non-BraTS-origin data. Emits NIfTI-1 `.nii.gz` whenever dims fit `i16::MAX`, else NIfTI-2.
+    /// Emits NIfTI-1 `.nii.gz` whenever dims fit `i16::MAX`, else NIfTI-2.
     fn from_smart(
         &self,
         src_smart_dir: &Path,
@@ -431,7 +462,9 @@ impl Standard for BratsStandard {
             if abs.is_dir() {
                 continue;
             }
-            let Ok(rel) = abs.strip_prefix(src_smart_dir) else { continue };
+            let Ok(rel) = abs.strip_prefix(src_smart_dir) else {
+                continue;
+            };
             let rel_s = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
@@ -448,7 +481,6 @@ impl Standard for BratsStandard {
                 continue;
             };
 
-            // Read-only metadata inspection — never mutates meta files
             let eff_meta_val = resolve_effective_meta_on_disk(src_smart_dir, &rel_s, false)
                 .unwrap_or(Value::Object(Map::new()));
             let eff_meta = eff_meta_val.as_object();
@@ -482,14 +514,12 @@ impl Standard for BratsStandard {
             );
             let mut dst_file = out_case_dir.join(&out_fname);
             if !used_paths.insert(dst_file.clone()) {
-                // Disambiguate multi-source files targeting the same BraTS slot
                 let stem = out_fname.strip_suffix(".nii.gz").unwrap_or(&out_fname);
                 let disambig = format!("{}_{}.nii.gz", coords.source, stem);
                 dst_file = out_case_dir.join(disambig);
                 used_paths.insert(dst_file.clone());
             }
 
-            // User's locked rule: BraTS gets NIfTI-1 if dims fit, else NIfTI-2
             let vol = NiftiVolume::read_from_path(abs).map_err(|e| e.to_string())?;
             let target_ver = if vol.fits_nifti1() {
                 NiftiVersion::Nifti1
@@ -527,14 +557,10 @@ impl InternalViewStandard for BratsStandard {
         ctx: &ConvertContext<'_>,
     ) -> Result<ConversionReport, String> {
         let tmp = make_ephemeral_stage("brats_to_dicom")?;
-        let res = (|| {
-            self.to_smart(src_dir, &tmp, ctx)?;
-            let mut r = DicomStandard.from_smart(&tmp, dst_dir, ctx)?;
-            r.from_standard = "BraTS".to_string();
-            Ok(r)
-        })();
-        let _ = fs::remove_dir_all(&tmp);
-        res
+        self.to_smart(src_dir, tmp.path(), ctx)?;
+        let mut r = DicomStandard.from_smart(tmp.path(), dst_dir, ctx)?;
+        r.from_standard = "BraTS".to_string();
+        Ok(r)
     }
 
     fn to_bids(
@@ -544,14 +570,10 @@ impl InternalViewStandard for BratsStandard {
         ctx: &ConvertContext<'_>,
     ) -> Result<ConversionReport, String> {
         let tmp = make_ephemeral_stage("brats_to_bids")?;
-        let res = (|| {
-            self.to_smart(src_dir, &tmp, ctx)?;
-            let mut r = BidsStandard.from_smart(&tmp, dst_dir, ctx)?;
-            r.from_standard = "BraTS".to_string();
-            Ok(r)
-        })();
-        let _ = fs::remove_dir_all(&tmp);
-        res
+        self.to_smart(src_dir, tmp.path(), ctx)?;
+        let mut r = BidsStandard.from_smart(tmp.path(), dst_dir, ctx)?;
+        r.from_standard = "BraTS".to_string();
+        Ok(r)
     }
 
     fn to_brats(
@@ -576,7 +598,9 @@ impl InternalViewStandard for BratsStandard {
 }
 
 pub(crate) fn read_brats_convention(eff_meta: Option<&Map<String, Value>>) -> (bool, char) {
-    let conv = eff_meta.and_then(|m| m.get("brats_convention")).and_then(|v| v.as_object());
+    let conv = eff_meta
+        .and_then(|m| m.get("brats_convention"))
+        .and_then(|v| v.as_object());
     let legacy = conv
         .and_then(|c| c.get("naming").and_then(|v| v.as_str()))
         .map(|s| s.eq_ignore_ascii_case("legacy"))
@@ -599,7 +623,9 @@ pub(crate) fn derive_brats_filename(
     legacy_naming: bool,
     sep: char,
 ) -> String {
-    if let Some(orig) = eff_meta.and_then(|m| m.get("brats_original_filename").and_then(|v| v.as_str())) {
+    if let Some(orig) =
+        eff_meta.and_then(|m| m.get("brats_original_filename").and_then(|v| v.as_str()))
+    {
         return orig.to_string();
     }
     let case_prefix = eff_meta
@@ -618,10 +644,10 @@ fn infer_brats_modality(
     if task == "segmentation" {
         return BratsModality::Seg;
     }
-    if let Some(tok) = eff_meta.and_then(|m| m.get("brats_modality").and_then(|v| v.as_str())) {
-        if let Some((m, _)) = BratsModality::parse_token(tok) {
-            return m;
-        }
+    if let Some(tok) = eff_meta.and_then(|m| m.get("brats_modality").and_then(|v| v.as_str()))
+        && let Some((m, _)) = BratsModality::parse_token(tok)
+    {
+        return m;
     }
     let hint = format!(
         "{} {} {}",

@@ -1,3 +1,6 @@
+//! Bidirectional view conversion matrix (`SMART`, `DICOM`, `BIDS`, `BraTS`, and custom Python standards)
+//! plus metadata-only tree projection and worktree materialization.
+
 pub mod bids;
 pub mod brats;
 pub mod custom_python;
@@ -7,21 +10,23 @@ pub mod smart;
 pub mod traits;
 
 use std::fs;
+use std::io;
 use std::path::Path;
+use tempfile::Builder as TempBuilder;
 
+use crate::storage::RepoLayout;
 use crate::storage::lfs::{has_lfs_raw, is_lfs_purged, materialize_lfs_file, read_lfs_pointer};
 use crate::storage::lfs_tree::materialize_lfs_directory;
 use crate::storage::object::read_object;
 use crate::storage::tree::{EntryKind, TreeNode};
-use crate::storage::RepoLayout;
 use crate::views::bids::BidsStandard;
 use crate::views::brats::BratsStandard;
 use crate::views::custom_python::PythonCustomStandard;
-use crate::views::dicom::{make_ephemeral_stage, DicomStandard};
+use crate::views::dicom::{DicomStandard, make_ephemeral_stage};
 use crate::views::smart::SmartStandard;
 use crate::views::traits::{
     ConversionReport, ConvertContext, InternalStandard, InternalViewStandard, MaterializeReport,
-    Standard, StandardId, ViewMap,
+    Standard, StandardId, ViewMap, copy_dir_recursive,
 };
 
 /// Resolve an internal standard into a boxed `InternalViewStandard`.
@@ -82,14 +87,10 @@ pub fn convert_between_standards(
                 }
                 _ => {
                     let tmp = make_ephemeral_stage("custom_convert_hub")?;
-                    let res = (|| {
-                        from_std.to_smart(src_dir, &tmp, ctx)?;
-                        let mut rep = to_std.from_smart(&tmp, dst_dir, ctx)?;
-                        rep.from_standard = from_std.name().to_string();
-                        Ok(rep)
-                    })();
-                    let _ = fs::remove_dir_all(&tmp);
-                    res
+                    from_std.to_smart(src_dir, tmp.path(), ctx)?;
+                    let mut rep = to_std.from_smart(tmp.path(), dst_dir, ctx)?;
+                    rep.from_standard = from_std.name().to_string();
+                    Ok(rep)
                 }
             }
         }
@@ -121,9 +122,10 @@ fn resolve_standard_standalone(
     }
 }
 
-/// Materialize a canonical SMART `TreeNode` into `dst_dir` in the specified view,
-/// keeping un-downloaded LFS entries sparse/absent when `ctx.allow_missing_lfs == true`,
-/// skipping purged objects safely, and writing `.git-med/view_map.json` (zero `.view.*` dotfiles!).
+/// Materialize a canonical SMART `TreeNode` into `dst_worktree` in the specified view.
+/// Stages the complete materialized/converted output into an isolated temp directory FIRST
+/// before clearing/swapping `dst_worktree`, so a failed conversion or missing LFS object NEVER
+/// wipes the user's working tree (`M-12`). Writes `.git-med/view_map.json` (zero `.view.*` dotfiles!).
 pub fn materialize_tree_into_view(
     layout: &RepoLayout,
     tree: &mut TreeNode,
@@ -134,12 +136,22 @@ pub fn materialize_tree_into_view(
     let standard = resolve_standard_for_repo(layout, view_name)?;
     let projected = standard.project_paths(layout, tree)?;
 
-    // Clear existing tracked worktree files (never touching `.git-med` or `.git`)
-    clear_worktree(dst_worktree).map_err(|e| format!("failed clearing worktree: {e}"))?;
+    fs::create_dir_all(dst_worktree).map_err(|e| format!("failed creating worktree: {e}"))?;
+    let tmp_root = layout.tmp_dir();
+    fs::create_dir_all(&tmp_root).map_err(|e| format!("failed creating .git-med/tmp: {e}"))?;
 
-    // 1. If target view is SMART, materialize directly into `dst_worktree`
+    // 1. Stage complete target view output BEFORE touching `dst_worktree`
     if standard.id() == StandardId::Internal(InternalStandard::Smart) {
-        let report = materialize_smart_dir(layout, tree, dst_worktree, ctx)?;
+        let view_stage = TempBuilder::new()
+            .prefix("view_smart_")
+            .tempdir_in(&tmp_root)
+            .map_err(|e| format!("failed creating staging dir: {e}"))?;
+        let report = materialize_smart_dir(layout, tree, view_stage.path(), ctx)?;
+
+        clear_worktree(dst_worktree).map_err(|e| format!("failed clearing worktree: {e}"))?;
+        move_dir_contents(view_stage.path(), dst_worktree)
+            .map_err(|e| format!("failed installing SMART worktree: {e}"))?;
+
         let vmap = ViewMap::from_projected("SMART", &projected);
         vmap.save(&layout.view_map_path())
             .map_err(|e| format!("failed writing view_map.json: {e}"))?;
@@ -147,20 +159,82 @@ pub fn materialize_tree_into_view(
     }
 
     // 2. For non-SMART views (DICOM, BIDS, BraTS, custom Python):
-    //    Materialize available SMART objects into an ephemeral staging dir, then invoke `standard.from_smart`!
-    let stage_dir = make_ephemeral_stage("materialize_view")?;
-    let res = (|| -> Result<MaterializeReport, String> {
-        let mut smart_rep = materialize_smart_dir(layout, tree, &stage_dir, ctx)?;
-        let conv = standard.from_smart(&stage_dir, dst_worktree, ctx)?;
-        smart_rep.view = standard.name().to_string();
-        smart_rep.materialized_files = conv.files_written;
-        let vmap = ViewMap::from_projected(standard.name(), &projected);
-        vmap.save(&layout.view_map_path())
-            .map_err(|e| format!("failed writing view_map.json: {e}"))?;
-        Ok(smart_rep)
-    })();
-    let _ = fs::remove_dir_all(&stage_dir);
-    res
+    //    Stage SMART -> run `standard.from_smart` into `view_stage` -> ONLY swap on 100% success!
+    let smart_stage = TempBuilder::new()
+        .prefix("smart_src_")
+        .tempdir_in(&tmp_root)
+        .map_err(|e| format!("failed creating SMART stage dir: {e}"))?;
+    let view_stage = TempBuilder::new()
+        .prefix("view_out_")
+        .tempdir_in(&tmp_root)
+        .map_err(|e| format!("failed creating view stage dir: {e}"))?;
+
+    let mut smart_rep = materialize_smart_dir(layout, tree, smart_stage.path(), ctx)?;
+    let conv = standard.from_smart(smart_stage.path(), view_stage.path(), ctx)?;
+    smart_rep.view = standard.name().to_string();
+    smart_rep.materialized_files = conv.files_written;
+
+    clear_worktree(dst_worktree).map_err(|e| format!("failed clearing worktree: {e}"))?;
+    move_dir_contents(view_stage.path(), dst_worktree)
+        .map_err(|e| format!("failed installing '{}' worktree: {e}", standard.name()))?;
+
+    let vmap = ViewMap::from_projected(standard.name(), &projected);
+    vmap.save(&layout.view_map_path())
+        .map_err(|e| format!("failed writing view_map.json: {e}"))?;
+    Ok(smart_rep)
+}
+
+/// Move all top-level entries from `src_dir` into `dst_dir` (rename first, copy fallback if cross-device).
+pub(crate) fn move_dir_contents(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst_dir)?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let sp = entry.path();
+        let dp = dst_dir.join(&name);
+        if dp.exists() {
+            if dp.is_dir() {
+                fs::remove_dir_all(&dp)?;
+            } else {
+                fs::remove_file(&dp)?;
+            }
+        }
+        if fs::rename(&sp, &dp).is_err() {
+            if sp.is_dir() {
+                copy_dir_recursive(&sp, &dp)?;
+            } else {
+                if let Some(p) = dp.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(&sp, &dp)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merge all files from `src_dir` into `dst_dir` without deleting unrelated existing files in `dst_dir`.
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+pub(crate) fn overlay_dir_contents(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst_dir)?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git-med" || name == ".git" {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst_dir.join(&name);
+        if sp.is_dir() {
+            overlay_dir_contents(&sp, &dp)?;
+        } else if sp.is_file() {
+            if let Some(p) = dp.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::copy(&sp, &dp)?;
+        }
+    }
+    Ok(())
 }
 
 /// Materialize canonical SMART `TreeNode` entries into `dst_dir`, updating `node.materialized` flags.
@@ -246,7 +320,6 @@ fn materialize_node_rec(
 
                 if !has_lfs_raw(layout, &ptr.hash) {
                     if ctx.allow_missing_lfs {
-                        // Keep sparse/absent on disk (never write fake stub .nii.gz!)
                         e.materialized = false;
                         rep.skipped_dehydrated_lfs += 1;
                         continue;
@@ -259,8 +332,9 @@ fn materialize_node_rec(
 
                 let out_path = dst_root.join(&rel);
                 if e.kind == EntryKind::LfsTree {
-                    materialize_lfs_directory(layout, &ptr.hash, &out_path)
-                        .map_err(|err| format!("failed materializing LFS directory '{rel}': {err}"))?;
+                    materialize_lfs_directory(layout, &ptr.hash, &out_path).map_err(|err| {
+                        format!("failed materializing LFS directory '{rel}': {err}")
+                    })?;
                 } else {
                     materialize_lfs_file(layout, &ptr.hash, &out_path)
                         .map_err(|err| format!("failed materializing LFS file '{rel}': {err}"))?;
@@ -273,7 +347,7 @@ fn materialize_node_rec(
     Ok(())
 }
 
-pub fn clear_worktree(worktree_root: &Path) -> std::io::Result<()> {
+pub fn clear_worktree(worktree_root: &Path) -> io::Result<()> {
     if !worktree_root.is_dir() {
         return Ok(());
     }

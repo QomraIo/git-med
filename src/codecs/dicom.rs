@@ -3,7 +3,7 @@ use dicom_core::value::{DataSetSequence, PrimitiveValue, Value};
 use dicom_core::{DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{
-    open_file, DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject, StandardDataDictionary,
+    DefaultDicomObject, FileMetaTableBuilder, InMemDicomObject, StandardDataDictionary, open_file,
 };
 use dicom_pixeldata::PixelDecoder;
 use serde_json::{Map, Value as JsonValue};
@@ -11,6 +11,7 @@ use std::io;
 use std::path::Path;
 
 use crate::codecs::nifti::NiftiDType;
+use crate::core::env_config::dicom_implementation_class_uid;
 
 /// JPEG 2000 & HTJ2K DICOM Transfer Syntax UIDs decoded via pure-Rust `dicom-toolkit-jpeg2000`.
 const J2K_TRANSFER_SYNTAXES: &[&str] = &[
@@ -51,10 +52,161 @@ pub struct ParsedDicomSlice {
     pub spacing_between_slices: Option<f64>,
     pub image_position_patient: [f64; 3],
     pub image_orientation_patient: [f64; 6],
-    /// Decoded native little-endian pixel bytes (rows * cols * num_frames * bytes_per_voxel)
+    /// Decoded native little-endian pixel bytes (rows * cols * num_frames * samples_per_pixel * bytes_per_voxel)
     pub pixel_bytes_le: Vec<u8>,
     /// Lossless non-pixel DICOM metadata map (human-readable tag names + standard hex keys)
     pub tags_json: Map<String, JsonValue>,
+}
+
+/// Hierarchical SMART §2 split of extracted clinical DICOM metadata:
+/// - Patient/Study/Series clinical tags go to L3/L4/L5 `_restricted_meta.json`
+/// - Open-safe acquisition physics go to L5 `_meta.json`
+/// - Instance tags (and UID provenance added by caller) go to L6 `<inst>.meta.json`
+#[derive(Debug, Clone, Default)]
+pub struct SplitDicomMetadata {
+    pub patient_restricted: Map<String, JsonValue>,
+    pub study_restricted: Map<String, JsonValue>,
+    pub series_restricted: Map<String, JsonValue>,
+    pub series_open: Map<String, JsonValue>,
+    pub instance_meta: Map<String, JsonValue>,
+}
+
+/// Split an extracted DICOM metadata map into SMART §2 open vs `_restricted_meta.json` tiers.
+pub fn split_dicom_metadata_by_level(tags_json: &Map<String, JsonValue>) -> SplitDicomMetadata {
+    let mut split = SplitDicomMetadata::default();
+
+    const PATIENT_KEYS: &[&str] = &["PatientID", "PatientName", "PatientSex", "PatientAge"];
+    const STUDY_KEYS: &[&str] = &[
+        "StudyInstanceUID",
+        "StudyDate",
+        "StudyTime",
+        "StudyDescription",
+        "StudyID",
+    ];
+    const SERIES_RESTRICTED_KEYS: &[&str] = &[
+        "SeriesInstanceUID",
+        "SeriesDescription",
+        "SeriesNumber",
+        "ProtocolName",
+        "FrameOfReferenceUID",
+    ];
+    const SERIES_OPEN_KEYS: &[&str] = &[
+        "Modality",
+        "Manufacturer",
+        "ManufacturersModelName",
+        "BodyPartExamined",
+        "ScanningSequence",
+        "SequenceVariant",
+        "InPlanePhaseEncodingDirection",
+        "MagneticFieldStrength",
+        "RepetitionTimeMs",
+        "RepetitionTime",
+        "EchoTimeMs",
+        "EchoTime",
+        "InversionTimeMs",
+        "FlipAngle",
+        "SliceThickness",
+        "SpacingBetweenSlices",
+    ];
+    const INSTANCE_KEYS: &[&str] = &[
+        "SOPClassUID",
+        "ImageType",
+        "PhotometricInterpretation",
+        "RescaleSlope",
+        "RescaleIntercept",
+    ];
+
+    for &k in PATIENT_KEYS {
+        if let Some(v) = tags_json.get(k) {
+            split.patient_restricted.insert(k.to_string(), v.clone());
+        }
+    }
+    for &k in STUDY_KEYS {
+        if let Some(v) = tags_json.get(k) {
+            split.study_restricted.insert(k.to_string(), v.clone());
+        }
+    }
+    for &k in SERIES_RESTRICTED_KEYS {
+        if let Some(v) = tags_json.get(k) {
+            split.series_restricted.insert(k.to_string(), v.clone());
+        }
+    }
+    for &k in SERIES_OPEN_KEYS {
+        if let Some(v) = tags_json.get(k) {
+            split.series_open.insert(k.to_string(), v.clone());
+        }
+    }
+    for &k in INSTANCE_KEYS {
+        if let Some(v) = tags_json.get(k) {
+            split.instance_meta.insert(k.to_string(), v.clone());
+        }
+    }
+
+    // Partition raw PS3.18 `dicom_tags` hex map so Patient/Study/Series raw tags stay in
+    // `_restricted_meta.json` and only non-PHI instance tags live in `<inst>.meta.json`.
+    if let Some(JsonValue::Object(raw_tags)) = tags_json.get("dicom_tags") {
+        let mut pat_raw = Map::new();
+        let mut stu_raw = Map::new();
+        let mut ser_raw = Map::new();
+        let mut inst_raw = Map::new();
+        for (hex, val) in raw_tags {
+            if hex.starts_with("0010") {
+                pat_raw.insert(hex.clone(), val.clone());
+            } else if matches!(
+                hex.as_str(),
+                "00080020"
+                    | "00080030"
+                    | "00080050"
+                    | "00080090"
+                    | "00081030"
+                    | "0020000D"
+                    | "00200010"
+            ) {
+                stu_raw.insert(hex.clone(), val.clone());
+            } else if matches!(
+                hex.as_str(),
+                "00080021"
+                    | "00080031"
+                    | "00080080"
+                    | "00080081"
+                    | "00081010"
+                    | "0008103E"
+                    | "00081040"
+                    | "00081050"
+                    | "00081070"
+                    | "00181030"
+                    | "0020000E"
+                    | "00200011"
+                    | "00200052"
+            ) {
+                ser_raw.insert(hex.clone(), val.clone());
+            } else {
+                inst_raw.insert(hex.clone(), val.clone());
+            }
+        }
+        if !pat_raw.is_empty() {
+            split
+                .patient_restricted
+                .insert("dicom_tags".to_string(), JsonValue::Object(pat_raw));
+        }
+        if !stu_raw.is_empty() {
+            split
+                .study_restricted
+                .insert("dicom_tags".to_string(), JsonValue::Object(stu_raw));
+        }
+        if !ser_raw.is_empty() {
+            split
+                .series_restricted
+                .insert("dicom_tags".to_string(), JsonValue::Object(ser_raw));
+        }
+        if !inst_raw.is_empty() {
+            split
+                .instance_meta
+                .insert("dicom_tags".to_string(), JsonValue::Object(inst_raw));
+        }
+    }
+
+    split
 }
 
 /// Fast Part 10 DICOM header validation (checks 128B preamble + `"DICM"`, required presentation tags, pixel data).
@@ -113,6 +265,9 @@ pub fn read_dicom_slice(path: &Path) -> Result<ParsedDicomSlice, String> {
     let cols = get_u16(&obj, tags::COLUMNS).ok_or("missing Columns")? as usize;
     let num_frames = get_i32(&obj, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize;
     let samples_per_pixel = get_u16(&obj, tags::SAMPLES_PER_PIXEL).unwrap_or(1);
+    if samples_per_pixel == 0 {
+        return Err("invalid DICOM SamplesPerPixel == 0".to_string());
+    }
     let bits_allocated = get_u16(&obj, tags::BITS_ALLOCATED).unwrap_or(16);
     let bits_stored = get_u16(&obj, tags::BITS_STORED).unwrap_or(bits_allocated);
     let pixel_representation = get_u16(&obj, tags::PIXEL_REPRESENTATION).unwrap_or(0);
@@ -137,13 +292,19 @@ pub fn read_dicom_slice(path: &Path) -> Result<ParsedDicomSlice, String> {
         .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
         .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
-    let ts_uid = obj.meta().transfer_syntax.trim().trim_end_matches('\0').to_string();
+    let ts_uid = obj
+        .meta()
+        .transfer_syntax
+        .trim()
+        .trim_end_matches('\0')
+        .to_string();
     let (pixel_bytes_le, dtype) = decode_pixel_data_pure_rust(
         &obj,
         &ts_uid,
         rows,
         cols,
         num_frames,
+        samples_per_pixel,
         bits_allocated,
         pixel_representation,
     )?;
@@ -180,12 +341,82 @@ pub fn read_dicom_slice(path: &Path) -> Result<ParsedDicomSlice, String> {
     })
 }
 
+/// Assemble encapsulated J2K/HTJ2K fragments into per-frame codestreams using DICOM Basic Offset Table
+/// (or concatenating fragments when `num_frames == 1`, or splitting on J2K SOC marker `0xFF 0x4F`).
+fn assemble_j2k_frames(
+    fragments: &[&[u8]],
+    offset_table: &[u32],
+    num_frames: usize,
+) -> Vec<Vec<u8>> {
+    if fragments.is_empty() {
+        return Vec::new();
+    }
+    if num_frames <= 1 {
+        let total: usize = fragments.iter().map(|f| f.len()).sum();
+        let mut combined = Vec::with_capacity(total);
+        for f in fragments {
+            combined.extend_from_slice(f);
+        }
+        return vec![combined];
+    }
+
+    // Use Basic Offset Table when present and matching frame count (DICOM PS3.5 A.4):
+    // Each fragment occupies 8 bytes (item tag + length) + fragment byte length.
+    if offset_table.len() == num_frames {
+        let mut frag_starts: Vec<u64> = Vec::with_capacity(fragments.len());
+        let mut cursor = 0u64;
+        for f in fragments {
+            frag_starts.push(cursor);
+            cursor = cursor.saturating_add(8).saturating_add(f.len() as u64);
+        }
+        let mut frames = Vec::with_capacity(num_frames);
+        for frame_idx in 0..num_frames {
+            let start_off = u64::from(offset_table[frame_idx]);
+            let end_off = offset_table
+                .get(frame_idx + 1)
+                .map(|&v| u64::from(v))
+                .unwrap_or(u64::MAX);
+            let mut frame_buf = Vec::new();
+            for (frag, &foff) in fragments.iter().zip(frag_starts.iter()) {
+                if foff >= start_off && foff < end_off {
+                    frame_buf.extend_from_slice(frag);
+                }
+            }
+            if !frame_buf.is_empty() {
+                frames.push(frame_buf);
+            }
+        }
+        if frames.len() == num_frames {
+            return frames;
+        }
+    }
+
+    // If 1 fragment per frame, map directly
+    if fragments.len() == num_frames {
+        return fragments.iter().map(|f| f.to_vec()).collect();
+    }
+
+    // Multi-fragment without BOT: start a new frame whenever a fragment starts with J2K SOC (0xFF 0x4F)
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for f in fragments {
+        let is_soc = f.len() >= 2 && f[0] == 0xFF && f[1] == 0x4F;
+        if is_soc || frames.is_empty() {
+            frames.push(f.to_vec());
+        } else if let Some(last) = frames.last_mut() {
+            last.extend_from_slice(f);
+        }
+    }
+    frames
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_pixel_data_pure_rust(
     obj: &DefaultDicomObject,
     ts_uid: &str,
     rows: usize,
     cols: usize,
     num_frames: usize,
+    samples_per_pixel: u16,
     bits_allocated: u16,
     pixel_representation: u16,
 ) -> Result<(Vec<u8>, NiftiDType), String> {
@@ -199,24 +430,33 @@ fn decode_pixel_data_pure_rust(
         other => return Err(format!("unsupported DICOM bit layout {:?}", other)),
     };
 
+    let expected = rows
+        .checked_mul(cols)
+        .and_then(|v| v.checked_mul(num_frames))
+        .and_then(|v| v.checked_mul(samples_per_pixel as usize))
+        .and_then(|v| v.checked_mul(dtype.bytes_per_voxel()))
+        .ok_or_else(|| "DICOM pixel buffer byte size overflow".to_string())?;
+
     // Pure-Rust JPEG 2000 & HTJ2K path via `dicom-toolkit-jpeg2000`
     if J2K_TRANSFER_SYNTAXES.contains(&ts_uid) {
         let elem = obj
             .element(tags::PIXEL_DATA)
             .map_err(|e| format!("missing PixelData: {e}"))?;
-        let fragments: Vec<&[u8]> = match elem.value() {
-            Value::PixelSequence(pfs) => {
-                pfs.fragments().iter().map(|f| f.as_slice()).collect()
-            }
-            Value::Primitive(_) => Vec::new(), // handled via elem.to_bytes() below
+        let (fragments, offset_table): (Vec<&[u8]>, Vec<u32>) = match elem.value() {
+            Value::PixelSequence(pfs) => (
+                pfs.fragments().iter().map(|f| f.as_slice()).collect(),
+                pfs.offset_table().to_vec(),
+            ),
+            Value::Primitive(_) => (Vec::new(), Vec::new()),
             _ => return Err("unexpected PixelData value for J2K transfer syntax".to_string()),
         };
 
         let settings = dicom_toolkit_jpeg2000::DecodeSettings::default();
         let mut all_bytes = Vec::new();
         if !fragments.is_empty() {
-            for frag in fragments {
-                let img = dicom_toolkit_jpeg2000::Image::new(frag, &settings)
+            let frames = assemble_j2k_frames(&fragments, &offset_table, num_frames);
+            for frame_codestream in frames {
+                let img = dicom_toolkit_jpeg2000::Image::new(&frame_codestream, &settings)
                     .map_err(|e| format!("pure-Rust J2K header decode failed: {e}"))?;
                 let raw = img
                     .decode_native()
@@ -228,11 +468,10 @@ fn decode_pixel_data_pure_rust(
                 .map_err(|e| format!("pure-Rust J2K decode failed: {e}"))?;
             let raw = img
                 .decode_native()
-                .map_err(|e| format!("pure-Rust J2K decode failed: {e}"))?;
+                .map_err(|e| format!("pure-Rust J2K pixel decode failed: {e}"))?;
             all_bytes.extend_from_slice(&raw.data);
         }
 
-        let expected = rows * cols * num_frames * dtype.bytes_per_voxel();
         if all_bytes.len() < expected {
             return Err(format!(
                 "decoded J2K pixel buffer too short: got {}, expected {}",
@@ -249,7 +488,6 @@ fn decode_pixel_data_pure_rust(
         .decode_pixel_data()
         .map_err(|e| format!("DICOM pixel decode failed for TS '{ts_uid}': {e}"))?;
 
-    let expected = rows * cols * num_frames * dtype.bytes_per_voxel();
     let bytes = decoded.data().to_vec();
     if bytes.len() < expected {
         return Err(format!(
@@ -266,7 +504,6 @@ pub fn extract_lossless_tags(obj: &DefaultDicomObject) -> Map<String, JsonValue>
     let mut out = Map::new();
     let mut raw_tags = Map::new();
 
-    // Record key physical/clinical acquisition fields under clean standard DICOM/BIDS-friendly names
     for (tag, key) in [
         (tags::PATIENT_ID, "PatientID"),
         (tags::PATIENT_NAME, "PatientName"),
@@ -288,10 +525,16 @@ pub fn extract_lossless_tags(obj: &DefaultDicomObject) -> Map<String, JsonValue>
         (tags::MANUFACTURER_MODEL_NAME, "ManufacturersModelName"),
         (tags::BODY_PART_EXAMINED, "BodyPartExamined"),
         (tags::IMAGE_TYPE, "ImageType"),
-        (tags::PHOTOMETRIC_INTERPRETATION, "PhotometricInterpretation"),
+        (
+            tags::PHOTOMETRIC_INTERPRETATION,
+            "PhotometricInterpretation",
+        ),
         (tags::SCANNING_SEQUENCE, "ScanningSequence"),
         (tags::SEQUENCE_VARIANT, "SequenceVariant"),
-        (tags::IN_PLANE_PHASE_ENCODING_DIRECTION, "InPlanePhaseEncodingDirection"),
+        (
+            tags::IN_PLANE_PHASE_ENCODING_DIRECTION,
+            "InPlanePhaseEncodingDirection",
+        ),
     ] {
         if let Some(s) = get_str(obj, tag) {
             out.insert(key.to_string(), JsonValue::String(s));
@@ -309,10 +552,10 @@ pub fn extract_lossless_tags(obj: &DefaultDicomObject) -> Map<String, JsonValue>
         (tags::RESCALE_SLOPE, "RescaleSlope"),
         (tags::RESCALE_INTERCEPT, "RescaleIntercept"),
     ] {
-        if let Some(v) = get_f64(obj, tag) {
-            if let Some(num) = serde_json::Number::from_f64(v) {
-                out.insert(key.to_string(), JsonValue::Number(num));
-            }
+        if let Some(v) = get_f64(obj, tag)
+            && let Some(num) = serde_json::Number::from_f64(v)
+        {
+            out.insert(key.to_string(), JsonValue::Number(num));
         }
     }
 
@@ -386,10 +629,7 @@ pub fn write_dicom_slice(dst_path: &Path, params: &DicomSliceWriteParams<'_>) ->
         NiftiDType::I16 => (16, 16, 15, 1),
         NiftiDType::U32 => (32, 32, 31, 0),
         NiftiDType::I32 => (32, 32, 31, 1),
-        NiftiDType::F32 | NiftiDType::F64 | NiftiDType::I64 | NiftiDType::U64 => {
-            // Handled via caller scaling to i16 before calling write_dicom_slice
-            (16, 16, 15, 1)
-        }
+        NiftiDType::F32 | NiftiDType::F64 | NiftiDType::I64 | NiftiDType::U64 => (16, 16, 15, 1),
     };
 
     // Restore non-geometric preserved tags first so our canonical geometry/UIDs override cleanly
@@ -549,35 +789,50 @@ pub fn write_dicom_slice(dst_path: &Path, params: &DicomSliceWriteParams<'_>) ->
     } else {
         let u16s: Vec<u16> = params
             .pixel_bytes_le
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         PrimitiveValue::U16(u16s.into())
     };
     obj.put(DataElement::new(tags::PIXEL_DATA, pixel_vr, pixel_val));
 
+    let impl_uid = dicom_implementation_class_uid();
     let file_obj = obj
         .with_meta(
             FileMetaTableBuilder::new()
                 .transfer_syntax("1.2.840.10008.1.2.1") // Explicit VR Little Endian
                 .media_storage_sop_class_uid(params.sop_class_uid)
                 .media_storage_sop_instance_uid(params.sop_instance_uid)
-                .implementation_class_uid("2.25.1045791345020260101"),
+                .implementation_class_uid(&impl_uid),
         )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("DICOM meta build failed: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("DICOM meta build failed: {e}"),
+            )
+        })?;
 
     if let Some(p) = dst_path.parent() {
         std::fs::create_dir_all(p)?;
     }
     file_obj
         .write_to_file(dst_path)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("DICOM write failed: {e}")))
+        .map_err(|e| io::Error::other(format!("DICOM write failed: {e}")))
 }
 
-fn restore_optional_tags(obj: &mut InMemDicomObject<StandardDataDictionary>, meta: &Map<String, JsonValue>) {
+fn restore_optional_tags(
+    obj: &mut InMemDicomObject<StandardDataDictionary>,
+    meta: &Map<String, JsonValue>,
+) {
     let string_tags: &[(&str, Tag, VR)] = &[
         ("Manufacturer", tags::MANUFACTURER, VR::LO),
-        ("ManufacturersModelName", tags::MANUFACTURER_MODEL_NAME, VR::LO),
+        (
+            "ManufacturersModelName",
+            tags::MANUFACTURER_MODEL_NAME,
+            VR::LO,
+        ),
         ("ProtocolName", tags::PROTOCOL_NAME, VR::LO),
         ("StudyDate", tags::STUDY_DATE, VR::DA),
         ("StudyTime", tags::STUDY_TIME, VR::TM),
@@ -589,14 +844,13 @@ fn restore_optional_tags(obj: &mut InMemDicomObject<StandardDataDictionary>, met
         ("PatientAge", tags::PATIENT_AGE, VR::AS),
     ];
     for &(key, tag, vr) in string_tags {
-        if let Some(s) = meta.get(key).and_then(|v| v.as_str()) {
-            if !s.trim().is_empty() {
-                obj.put(DataElement::new(tag, vr, PrimitiveValue::from(s.trim())));
-            }
+        if let Some(s) = meta.get(key).and_then(|v| v.as_str())
+            && !s.trim().is_empty()
+        {
+            obj.put(DataElement::new(tag, vr, PrimitiveValue::from(s.trim())));
         }
     }
 
-    // Restore MR/CT acquisition physics (supporting both DICOM ms and BIDS seconds keys!)
     if let Some(v) = meta.get("MagneticFieldStrength").and_then(|v| v.as_f64()) {
         obj.put(DataElement::new(
             tags::MAGNETIC_FIELD_STRENGTH,
@@ -607,7 +861,11 @@ fn restore_optional_tags(obj: &mut InMemDicomObject<StandardDataDictionary>, met
     let tr_ms = meta
         .get("RepetitionTimeMs")
         .and_then(|v| v.as_f64())
-        .or_else(|| meta.get("RepetitionTime").and_then(|v| v.as_f64()).map(|s| s * 1000.0));
+        .or_else(|| {
+            meta.get("RepetitionTime")
+                .and_then(|v| v.as_f64())
+                .map(|s| s * 1000.0)
+        });
     if let Some(v) = tr_ms {
         obj.put(DataElement::new(
             tags::REPETITION_TIME,
@@ -615,10 +873,11 @@ fn restore_optional_tags(obj: &mut InMemDicomObject<StandardDataDictionary>, met
             PrimitiveValue::from(format!("{v:.4}")),
         ));
     }
-    let te_ms = meta
-        .get("EchoTimeMs")
-        .and_then(|v| v.as_f64())
-        .or_else(|| meta.get("EchoTime").and_then(|v| v.as_f64()).map(|s| s * 1000.0));
+    let te_ms = meta.get("EchoTimeMs").and_then(|v| v.as_f64()).or_else(|| {
+        meta.get("EchoTime")
+            .and_then(|v| v.as_f64())
+            .map(|s| s * 1000.0)
+    });
     if let Some(v) = te_ms {
         obj.put(DataElement::new(
             tags::ECHO_TIME,
@@ -657,19 +916,22 @@ fn get_i32(obj: &DefaultDicomObject, tag: Tag) -> Option<i32> {
 }
 
 fn get_f64(obj: &DefaultDicomObject, tag: Tag) -> Option<f64> {
-    obj.element(tag)
-        .ok()?
-        .to_float64()
-        .ok()
-        .or_else(|| get_str(obj, tag)?.split('\\').next()?.trim().parse::<f64>().ok())
+    obj.element(tag).ok()?.to_float64().ok().or_else(|| {
+        get_str(obj, tag)?
+            .split('\\')
+            .next()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+    })
 }
 
 fn get_f64_vec(obj: &DefaultDicomObject, tag: Tag) -> Option<Vec<f64>> {
     let elem = obj.element(tag).ok()?;
-    if let Ok(vals) = elem.to_multi_float64() {
-        if !vals.is_empty() {
-            return Some(vals);
-        }
+    if let Ok(vals) = elem.to_multi_float64()
+        && !vals.is_empty()
+    {
+        return Some(vals);
     }
     let s = elem.to_str().ok()?;
     let parsed: Vec<f64> = s
@@ -677,4 +939,28 @@ fn get_f64_vec(obj: &DefaultDicomObject, tag: Tag) -> Option<Vec<f64>> {
         .filter_map(|t| t.trim().parse::<f64>().ok())
         .collect();
     (!parsed.is_empty()).then_some(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembles_multi_fragment_j2k_single_and_bot_frames() {
+        // Single-frame split across 3 fragments -> concatenated into 1 frame
+        let f1 = [0xFFu8, 0x4F, 0x01];
+        let f2 = [0x02u8, 0x03];
+        let f3 = [0xFFu8, 0xD9];
+        let frames = assemble_j2k_frames(&[&f1, &f2, &f3], &[], 1);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], vec![0xFF, 0x4F, 0x01, 0x02, 0x03, 0xFF, 0xD9]);
+
+        // 2-frame sequence with Basic Offset Table:
+        // Frame 0 = f1 (len 3 -> item 11) + f2 (len 2 -> item 10) => offset 21 for frame 1
+        let f4 = [0xFFu8, 0x4F, 0xAA, 0xFF, 0xD9];
+        let frames2 = assemble_j2k_frames(&[&f1, &f2, &f4], &[0, 21], 2);
+        assert_eq!(frames2.len(), 2);
+        assert_eq!(frames2[0], vec![0xFF, 0x4F, 0x01, 0x02, 0x03]);
+        assert_eq!(frames2[1], vec![0xFF, 0x4F, 0xAA, 0xFF, 0xD9]);
+    }
 }

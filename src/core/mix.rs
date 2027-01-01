@@ -1,10 +1,12 @@
 use std::path::Path;
 
-use crate::smart::mix::{mix_commits, ConflictStrategy, MixResult, MixSource};
+use crate::core::env_config::resolve_author;
+use crate::smart::mix::{ConflictStrategy, MixResult, MixSource, mix_commits};
 use crate::storage::commit::{
     load_tree_from_commit, read_branch_ref, resolve_head, write_branch_ref,
 };
-use crate::storage::RepoLayout;
+use crate::storage::object::atomic_write_replace;
+use crate::storage::{RepoLayout, validate_branch_name};
 use crate::views::materialize_tree_into_view;
 use crate::views::traits::ConvertContext;
 
@@ -32,6 +34,7 @@ pub fn mix_in(
         let (src_spec, branch) = raw.split_once("::").unwrap_or((raw.as_str(), "main"));
         let src_spec = src_spec.trim();
         let branch = branch.trim();
+        validate_branch_name(branch)?;
 
         if src_spec == "self" || src_spec == "." {
             let ch = read_branch_ref(&target_layout, branch)
@@ -52,8 +55,9 @@ pub fn mix_in(
                     #[cfg(not(feature = "cli"))]
                     None,
                 );
-                let ch = crate::core::block_on(client.fetch_branch(src_spec, &target_layout, branch))
-                    .map_err(|e| format!("failed fetching remote '{raw}': {e}"))?;
+                let ch =
+                    crate::core::block_on(client.fetch_branch(src_spec, &target_layout, branch))
+                        .map_err(|e| format!("failed fetching remote '{raw}': {e}"))?;
                 let clean_spec = src_spec
                     .trim_end_matches('/')
                     .strip_suffix(".git")
@@ -73,7 +77,9 @@ pub fn mix_in(
         } else {
             let local_layout = RepoLayout::worktree(Path::new(src_spec));
             if !local_layout.exists() {
-                return Err(format!("source repository '{src_spec}' is not a git-med repo"));
+                return Err(format!(
+                    "source repository '{src_spec}' is not a git-med repo"
+                ));
             }
             let ch = read_branch_ref(&local_layout, branch)
                 .map_err(|e| e.to_string())?
@@ -92,7 +98,7 @@ pub fn mix_in(
         }
     }
 
-    let author = std::env::var("USER").unwrap_or_else(|_| "git-med".to_string());
+    let author = resolve_author(None);
     let result = mix_commits(
         &resolved,
         "self",
@@ -101,21 +107,23 @@ pub fn mix_in(
         strategy,
         &author,
         message,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
 
     if let Some(ref sym) = symref_opt {
         let short = sym.strip_prefix("refs/heads/").unwrap_or(sym);
         write_branch_ref(&target_layout, short, &result.commit_hash).map_err(|e| e.to_string())?;
     } else {
-        std::fs::write(
-            target_layout.head_path(),
-            format!("{}\n", result.commit_hash.to_hex()),
+        let head_path = target_layout.head_path();
+        atomic_write_replace(
+            &head_path,
+            format!("{}\n", result.commit_hash.to_hex()).as_bytes(),
         )
         .map_err(|e| e.to_string())?;
     }
 
-    let mut tree = load_tree_from_commit(&target_layout, &result.commit_hash)
-        .map_err(|e| e.to_string())?;
+    let mut tree =
+        load_tree_from_commit(&target_layout, &result.commit_hash).map_err(|e| e.to_string())?;
     let view_name = target_layout.read_view_name().map_err(|e| e.to_string())?;
     let ctx = ConvertContext::for_repo(&target_layout, Some(result.commit_hash));
     materialize_tree_into_view(&target_layout, &mut tree, &view_name, repo_root, &ctx)?;

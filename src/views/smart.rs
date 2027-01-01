@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use crate::smart::validator::validate_smart_workspace;
 use crate::smart::ComplianceReport;
-use crate::storage::tree::TreeNode;
+use crate::smart::validator::validate_smart_workspace;
 use crate::storage::RepoLayout;
+use crate::storage::tree::TreeNode;
 use crate::views::bids::BidsStandard;
 use crate::views::brats::BratsStandard;
 use crate::views::dicom::DicomStandard;
 use crate::views::projection::project_smart_tree;
 use crate::views::traits::{
-    copy_dir_recursive, ConversionReport, ConvertContext, InternalStandard, InternalViewStandard,
-    ProjectedEntry, Standard, StandardId,
+    ConversionReport, ConvertContext, InternalStandard, InternalViewStandard, ProjectedEntry,
+    Standard, StandardId, copy_dir_recursive,
 };
 
 pub struct SmartStandard;

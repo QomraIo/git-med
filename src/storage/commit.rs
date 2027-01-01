@@ -1,11 +1,15 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 
 use crate::storage::hash::ObjectHash;
-use crate::storage::object::{object_exists, read_object, write_object};
+use crate::storage::object::{atomic_write_replace, object_exists, read_object, write_object};
 use crate::storage::tree::{EntryKind, TreeNode};
-use crate::storage::{ObjectType, RepoLayout};
+use crate::storage::{ObjectType, RepoLayout, validate_branch_name};
+
+/// Raw object list collected for packfile construction: `(hash, type, uncompressed_body)`.
+pub type CollectedObjects = Vec<(ObjectHash, ObjectType, Vec<u8>)>;
 
 /// Canonical Git-med commit object (addressed by SHA-256 `ObjectHash`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +118,10 @@ pub fn read_commit(layout: &RepoLayout, hash: &ObjectHash) -> io::Result<Commit>
     Commit::parse(&body)
 }
 
-pub fn load_tree_from_commit(layout: &RepoLayout, commit_hash: &ObjectHash) -> io::Result<TreeNode> {
+pub fn load_tree_from_commit(
+    layout: &RepoLayout,
+    commit_hash: &ObjectHash,
+) -> io::Result<TreeNode> {
     let commit = read_commit(layout, commit_hash)?;
     TreeNode::load_tree(layout, &commit.tree)
 }
@@ -139,7 +146,7 @@ pub fn load_shallow_boundaries(layout: &RepoLayout) -> io::Result<HashSet<Object
     Ok(set)
 }
 
-/// Persist shallow boundary commits to `.git-med/shallow`.
+/// Persist shallow boundary commits to `.git-med/shallow` atomically.
 pub fn save_shallow_boundaries(
     layout: &RepoLayout,
     shallows: &HashSet<ObjectHash>,
@@ -153,7 +160,7 @@ pub fn save_shallow_boundaries(
     }
     let mut sorted: Vec<String> = shallows.iter().map(|h| h.to_hex()).collect();
     sorted.sort();
-    fs::write(p, format!("{}\n", sorted.join("\n")))
+    atomic_write_replace(&p, format!("{}\n", sorted.join("\n")).as_bytes())
 }
 
 /// Check if `ancestor` is reachable from `descendant` (shallow-safe: terminates cleanly at shallow boundaries).
@@ -209,8 +216,8 @@ fn reachable_ancestors(
         }
         let commit = read_commit(layout, &cur)?;
         for p in commit.parents {
-            if !dist.contains_key(&p) {
-                dist.insert(p, d + 1);
+            if let Entry::Vacant(vac) = dist.entry(p) {
+                vac.insert(d + 1);
                 q.push_back(p);
             }
         }
@@ -238,7 +245,6 @@ pub fn find_merge_base(
     if common.is_empty() {
         return Ok(None);
     }
-    // Keep only maximal common ancestors (those not an ancestor of another common ancestor).
     common.sort_by_key(|(h, score)| (*score, *h));
     Ok(Some(common[0].0))
 }
@@ -304,13 +310,12 @@ pub fn find_introducing_commit(
             if visited.contains(p) || !object_exists(layout, p) {
                 continue;
             }
-            if let Ok(ptree) = load_tree_from_commit(layout, p) {
-                if let Some(node) = ptree.get_path(smart_path) {
-                    if node.object_hash == Some(*leaf_hash) {
-                        matching_parent = Some(*p);
-                        break;
-                    }
-                }
+            if let Ok(ptree) = load_tree_from_commit(layout, p)
+                && let Some(node) = ptree.get_path(smart_path)
+                && node.object_hash == Some(*leaf_hash)
+            {
+                matching_parent = Some(*p);
+                break;
             }
         }
         match matching_parent {
@@ -327,7 +332,7 @@ pub fn collect_objects_for_wants(
     wants: &[ObjectHash],
     haves: &[ObjectHash],
     max_depth: Option<usize>,
-) -> io::Result<(Vec<(ObjectHash, ObjectType, Vec<u8>)>, HashSet<ObjectHash>)> {
+) -> io::Result<(CollectedObjects, HashSet<ObjectHash>)> {
     let repo_shallows = load_shallow_boundaries(layout)?;
 
     // 1. Collect all objects already known via `haves`
@@ -339,7 +344,7 @@ pub fn collect_objects_for_wants(
     // 2. Traverse commits from `wants` up to shallow boundaries / `max_depth`
     let mut emitted_shallows = HashSet::new();
     let mut seen_objects = HashSet::new();
-    let mut collected: Vec<(ObjectHash, ObjectType, Vec<u8>)> = Vec::new();
+    let mut collected: CollectedObjects = Vec::new();
     let mut commit_queue: VecDeque<(ObjectHash, usize)> = VecDeque::new();
     let mut seen_commits = HashSet::new();
 
@@ -366,7 +371,13 @@ pub fn collect_objects_for_wants(
         }
 
         // Collect the commit's full tree & leaves
-        collect_tree_objects(layout, &commit.tree, &excluded, &mut seen_objects, &mut collected)?;
+        collect_tree_objects(
+            layout,
+            &commit.tree,
+            &excluded,
+            &mut seen_objects,
+            &mut collected,
+        )?;
 
         // Enforce shallow boundary or requested `--depth`
         let hit_depth = max_depth.is_some_and(|m| depth >= m);
@@ -392,7 +403,7 @@ fn collect_tree_objects(
     tree_hash: &ObjectHash,
     excluded: &HashSet<ObjectHash>,
     seen: &mut HashSet<ObjectHash>,
-    out: &mut Vec<(ObjectHash, ObjectType, Vec<u8>)>,
+    out: &mut CollectedObjects,
 ) -> io::Result<()> {
     if excluded.contains(tree_hash) || !seen.insert(*tree_hash) {
         return Ok(());
@@ -409,14 +420,15 @@ fn collect_node_leaves(
     node: &TreeNode,
     excluded: &HashSet<ObjectHash>,
     seen: &mut HashSet<ObjectHash>,
-    out: &mut Vec<(ObjectHash, ObjectType, Vec<u8>)>,
+    out: &mut CollectedObjects,
 ) -> io::Result<()> {
     for m in node.meta.values() {
-        if let Some(h) = m.object_hash {
-            if !excluded.contains(&h) && seen.insert(h) {
-                let (ot, body) = read_object(layout, &h)?;
-                out.push((h, ot, body));
-            }
+        if let Some(h) = m.object_hash
+            && !excluded.contains(&h)
+            && seen.insert(h)
+        {
+            let (ot, body) = read_object(layout, &h)?;
+            out.push((h, ot, body));
         }
     }
     for e in node.entries.values() {
@@ -511,7 +523,8 @@ pub fn resolve_head(layout: &RepoLayout) -> io::Result<(Option<String>, Option<O
 
 /// Read commit hash for a local branch under `.git-med/refs/heads/<branch>`.
 pub fn read_branch_ref(layout: &RepoLayout, branch: &str) -> io::Result<Option<ObjectHash>> {
-    let clean = branch.trim().strip_prefix("refs/heads/").unwrap_or(branch.trim());
+    let clean =
+        validate_branch_name(branch).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let path = layout.refs_heads_dir().join(clean);
     if !path.is_file() {
         return Ok(None);
@@ -526,12 +539,10 @@ pub fn read_branch_ref(layout: &RepoLayout, branch: &str) -> io::Result<Option<O
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Update `.git-med/refs/heads/<branch>` atomically.
+/// Update `.git-med/refs/heads/<branch>` atomically via temp file + sync + persist.
 pub fn write_branch_ref(layout: &RepoLayout, branch: &str, hash: &ObjectHash) -> io::Result<()> {
-    let clean = branch.trim().strip_prefix("refs/heads/").unwrap_or(branch.trim());
+    let clean =
+        validate_branch_name(branch).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let path = layout.refs_heads_dir().join(clean);
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p)?;
-    }
-    fs::write(path, format!("{}\n", hash.to_hex()))
+    atomic_write_replace(&path, format!("{}\n", hash.to_hex()).as_bytes())
 }

@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use crate::codecs::affine::{mat4_to_nifti_qform, nifti_qform_to_mat4, Mat4, IDENTITY_MAT4};
+use crate::codecs::affine::{IDENTITY_MAT4, Mat4, mat4_to_nifti_qform, nifti_qform_to_mat4};
+use crate::core::env_config::max_nifti_decompressed_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NiftiVersion {
@@ -74,6 +75,15 @@ impl NiftiDType {
     pub fn bytes_per_voxel(self) -> usize {
         (self.bitpix() / 8) as usize
     }
+}
+
+/// Lightweight NIfTI-1/NIfTI-2 header summary read without decompressing voxel payloads.
+#[derive(Debug, Clone)]
+pub struct NiftiHeaderInfo {
+    pub version: NiftiVersion,
+    pub dims: Vec<usize>,
+    pub dtype: NiftiDType,
+    pub pixdim: [f64; 8],
 }
 
 /// Complete, version-preserving in-memory NIfTI-1 / NIfTI-2 volume representation.
@@ -146,7 +156,10 @@ impl NiftiVolume {
     }
 
     pub fn voxel_count(&self) -> usize {
-        self.dims.iter().copied().product::<usize>()
+        self.dims
+            .iter()
+            .copied()
+            .fold(1usize, |acc, d| acc.saturating_mul(d))
     }
 
     /// Zero PHI free-text fields (`descrip`, `aux_file`, `db_name`) for `data/open/` hygiene.
@@ -163,35 +176,28 @@ impl NiftiVolume {
         } else {
             (
                 self.scl_slope,
-                if self.scl_inter.is_finite() { self.scl_inter } else { 0.0 },
+                if self.scl_inter.is_finite() {
+                    self.scl_inter
+                } else {
+                    0.0
+                },
             )
         }
     }
 
     /// Decode all voxels into `Vec<f64>` (optionally applying `scl_slope * raw + scl_inter`).
     pub fn to_f64_voxels(&self, apply_scaling: bool) -> Vec<f64> {
-        let n = self.voxel_count();
+        let bpv = self.dtype.bytes_per_voxel();
+        let max_from_buf = self.data_le.len() / bpv.max(1);
+        let n = self.voxel_count().min(max_from_buf);
         let (slope, inter) = if apply_scaling {
             self.effective_scaling()
         } else {
             (1.0, 0.0)
         };
         let mut out = Vec::with_capacity(n);
-        let bpv = self.dtype.bytes_per_voxel();
-        for i in 0..n {
-            let chunk = &self.data_le[i * bpv..(i + 1) * bpv];
-            let raw = match self.dtype {
-                NiftiDType::U8 => chunk[0] as f64,
-                NiftiDType::I8 => (chunk[0] as i8) as f64,
-                NiftiDType::I16 => i16::from_le_bytes(chunk.try_into().unwrap()) as f64,
-                NiftiDType::U16 => u16::from_le_bytes(chunk.try_into().unwrap()) as f64,
-                NiftiDType::I32 => i32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-                NiftiDType::U32 => u32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-                NiftiDType::I64 => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
-                NiftiDType::U64 => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
-                NiftiDType::F32 => f32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-                NiftiDType::F64 => f64::from_le_bytes(chunk.try_into().unwrap()),
-            };
+        for chunk in self.data_le.chunks_exact(bpv).take(n) {
+            let raw = decode_voxel_le(self.dtype, chunk);
             out.push(raw * slope + inter);
         }
         out
@@ -206,27 +212,48 @@ impl NiftiVolume {
         if self.dims.len() <= 3 {
             return vec![all];
         }
-        let n_planes = *self.dims.last().unwrap_or(&1);
-        let plane_len = all.len() / n_planes.max(1);
+        let n_planes = (*self.dims.last().unwrap_or(&1)).max(1);
+        let plane_len = all.len() / n_planes;
         (0..n_planes)
             .map(|p| all[p * plane_len..(p + 1) * plane_len].to_vec())
             .collect()
     }
 
     /// Read a `.nii.gz` (or `.nii` for external non-SMART inputs) from disk.
-    /// Uses `MultiGzDecoder` so BGZF/concatenated `.nii.gz` files never truncate.
+    /// Uses `MultiGzDecoder` (BGZF-safe) with a configurable decompression cap to prevent gzip bombs.
     pub fn read_from_path(path: &Path) -> io::Result<Self> {
+        let limit = max_nifti_decompressed_bytes();
         let is_gz = path
             .file_name()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase().ends_with(".gz"))
             .unwrap_or(false);
         let raw = if is_gz {
-            let mut dec = MultiGzDecoder::new(File::open(path)?);
+            let dec = MultiGzDecoder::new(File::open(path)?);
             let mut buf = Vec::new();
-            dec.read_to_end(&mut buf)?;
+            dec.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+            if (buf.len() as u64) > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed NIfTI '{}' exceeds maximum allowed size ({limit} bytes)",
+                        path.display()
+                    ),
+                ));
+            }
             buf
         } else {
+            let meta = std::fs::metadata(path)?;
+            if meta.len() > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "NIfTI '{}' ({} bytes) exceeds maximum allowed size ({limit} bytes)",
+                        path.display(),
+                        meta.len()
+                    ),
+                ));
+            }
             std::fs::read(path)?
         };
         Self::parse_uncompressed(&raw)
@@ -240,8 +267,9 @@ impl NiftiVolume {
                 format!("NIfTI stream too short ({} bytes)", raw.len()),
             ));
         }
-        let sz_le = i32::from_le_bytes(raw[0..4].try_into().unwrap());
-        let sz_be = i32::from_be_bytes(raw[0..4].try_into().unwrap());
+        let b4 = [raw[0], raw[1], raw[2], raw[3]];
+        let sz_le = i32::from_le_bytes(b4);
+        let sz_be = i32::from_be_bytes(b4);
         if sz_le == 348 {
             parse_nifti1(raw, true)
         } else if sz_be == 348 {
@@ -259,7 +287,10 @@ impl NiftiVolume {
     }
 
     /// Serialize to uncompressed NIfTI-1 or NIfTI-2 bytes (little-endian).
-    pub fn to_uncompressed_bytes(&self, version_override: Option<NiftiVersion>) -> io::Result<Vec<u8>> {
+    pub fn to_uncompressed_bytes(
+        &self,
+        version_override: Option<NiftiVersion>,
+    ) -> io::Result<Vec<u8>> {
         let ver = version_override.unwrap_or(self.version);
         match ver {
             NiftiVersion::Nifti1 => {
@@ -316,27 +347,224 @@ pub fn detect_nifti_gz_version(path: &Path) -> io::Result<NiftiVersion> {
     }
 }
 
+/// Stream-read ONLY the first 540 bytes of a `.nii.gz` (or `.nii`) file and parse dimensions,
+/// datatype, and pixdims without decompressing or allocating voxel data.
+pub fn read_nifti_header(path: &Path) -> io::Result<NiftiHeaderInfo> {
+    let is_gz = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase().ends_with(".gz"))
+        .unwrap_or(false);
+    let mut hdr = vec![0u8; 540];
+    let mut read_total = 0usize;
+    if is_gz {
+        let mut dec = MultiGzDecoder::new(File::open(path)?);
+        while read_total < hdr.len() {
+            match dec.read(&mut hdr[read_total..]) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        let mut f = File::open(path)?;
+        while read_total < hdr.len() {
+            match f.read(&mut hdr[read_total..]) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if read_total < 348 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("truncated NIfTI header ({read_total} bytes)"),
+        ));
+    }
+    let b4 = [hdr[0], hdr[1], hdr[2], hdr[3]];
+    let sz_le = i32::from_le_bytes(b4);
+    let sz_be = i32::from_be_bytes(b4);
+    if sz_le == 348 || sz_be == 348 {
+        let le = sz_le == 348;
+        if &hdr[344..348] != b"n+1\0" && &hdr[344..348] != b"ni1\0" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid NIfTI-1 magic",
+            ));
+        }
+        let ndim = read_i16(&hdr, 40, le).clamp(1, 7) as usize;
+        let mut dims = Vec::with_capacity(ndim);
+        for i in 0..ndim {
+            let d = read_i16(&hdr, 42 + i * 2, le);
+            if d <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-positive NIfTI-1 dim[{}]={d}", i + 1),
+                ));
+            }
+            dims.push(d as usize);
+        }
+        let dtype = NiftiDType::from_code(read_i16(&hdr, 70, le))?;
+        let mut pixdim = [1.0f64; 8];
+        for (i, slot) in pixdim.iter_mut().enumerate() {
+            *slot = read_f32(&hdr, 76 + i * 4, le) as f64;
+        }
+        Ok(NiftiHeaderInfo {
+            version: NiftiVersion::Nifti1,
+            dims,
+            dtype,
+            pixdim,
+        })
+    } else if (sz_le == 540 || sz_be == 540) && read_total >= 540 {
+        let le = sz_le == 540;
+        if &hdr[4..8] != b"n+2\0" && &hdr[4..8] != b"ni2\0" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid NIfTI-2 magic",
+            ));
+        }
+        let dtype = NiftiDType::from_code(read_i16(&hdr, 12, le))?;
+        let ndim = read_i64(&hdr, 16, le).clamp(1, 7) as usize;
+        let mut dims = Vec::with_capacity(ndim);
+        for i in 0..ndim {
+            let d = read_i64(&hdr, 24 + i * 8, le);
+            if d <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-positive NIfTI-2 dim[{}]={d}", i + 1),
+                ));
+            }
+            let d_usize = usize::try_from(d).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "NIfTI-2 dimension overflow")
+            })?;
+            dims.push(d_usize);
+        }
+        let mut pixdim = [1.0f64; 8];
+        for (i, slot) in pixdim.iter_mut().enumerate() {
+            *slot = read_f64(&hdr, 104 + i * 8, le);
+        }
+        Ok(NiftiHeaderInfo {
+            version: NiftiVersion::Nifti2,
+            dims,
+            dtype,
+            pixdim,
+        })
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unrecognized NIfTI sizeof_hdr ({sz_le}/{sz_be})"),
+        ))
+    }
+}
+
+#[inline]
+fn decode_voxel_le(dtype: NiftiDType, chunk: &[u8]) -> f64 {
+    match dtype {
+        NiftiDType::U8 => chunk[0] as f64,
+        NiftiDType::I8 => (chunk[0] as i8) as f64,
+        NiftiDType::I16 => i16::from_le_bytes([chunk[0], chunk[1]]) as f64,
+        NiftiDType::U16 => u16::from_le_bytes([chunk[0], chunk[1]]) as f64,
+        NiftiDType::I32 => i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64,
+        NiftiDType::U32 => u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64,
+        NiftiDType::I64 => i64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) as f64,
+        NiftiDType::U64 => u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) as f64,
+        NiftiDType::F32 => f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64,
+        NiftiDType::F64 => f64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]),
+    }
+}
+
+#[inline]
+fn read_i16(raw: &[u8], o: usize, le: bool) -> i16 {
+    let b = [raw[o], raw[o + 1]];
+    if le {
+        i16::from_le_bytes(b)
+    } else {
+        i16::from_be_bytes(b)
+    }
+}
+
+#[inline]
+fn read_i32(raw: &[u8], o: usize, le: bool) -> i32 {
+    let b = [raw[o], raw[o + 1], raw[o + 2], raw[o + 3]];
+    if le {
+        i32::from_le_bytes(b)
+    } else {
+        i32::from_be_bytes(b)
+    }
+}
+
+#[inline]
+fn read_i64(raw: &[u8], o: usize, le: bool) -> i64 {
+    let b = [
+        raw[o],
+        raw[o + 1],
+        raw[o + 2],
+        raw[o + 3],
+        raw[o + 4],
+        raw[o + 5],
+        raw[o + 6],
+        raw[o + 7],
+    ];
+    if le {
+        i64::from_le_bytes(b)
+    } else {
+        i64::from_be_bytes(b)
+    }
+}
+
+#[inline]
+fn read_f32(raw: &[u8], o: usize, le: bool) -> f32 {
+    let b = [raw[o], raw[o + 1], raw[o + 2], raw[o + 3]];
+    if le {
+        f32::from_le_bytes(b)
+    } else {
+        f32::from_be_bytes(b)
+    }
+}
+
+#[inline]
+fn read_f64(raw: &[u8], o: usize, le: bool) -> f64 {
+    let b = [
+        raw[o],
+        raw[o + 1],
+        raw[o + 2],
+        raw[o + 3],
+        raw[o + 4],
+        raw[o + 5],
+        raw[o + 6],
+        raw[o + 7],
+    ];
+    if le {
+        f64::from_le_bytes(b)
+    } else {
+        f64::from_be_bytes(b)
+    }
+}
+
 // ============================================================================
 // NIfTI-1 (348B header + 4B extender = 352B vox_offset)
+// Per nifti1.h: sizeof_hdr=0..4, data_type=4..14, db_name=14..32, extents=32..36
 // ============================================================================
 
 fn parse_nifti1(raw: &[u8], le: bool) -> io::Result<NiftiVolume> {
     if &raw[344..348] != b"n+1\0" && &raw[344..348] != b"ni1\0" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid NIfTI-1 magic"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid NIfTI-1 magic",
+        ));
     }
-    let ri16 = |o: usize| -> i16 {
-        let b: [u8; 2] = raw[o..o + 2].try_into().unwrap();
-        if le { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) }
-    };
-    let rf32 = |o: usize| -> f32 {
-        let b: [u8; 4] = raw[o..o + 4].try_into().unwrap();
-        if le { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }
-    };
 
-    let ndim = ri16(40).clamp(1, 7) as usize;
+    let ndim = read_i16(raw, 40, le).clamp(1, 7) as usize;
     let mut dims = Vec::with_capacity(ndim);
     for i in 0..ndim {
-        let d = ri16(42 + i * 2);
+        let d = read_i16(raw, 42 + i * 2, le);
         if d <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -346,39 +574,78 @@ fn parse_nifti1(raw: &[u8], le: bool) -> io::Result<NiftiVolume> {
         dims.push(d as usize);
     }
 
-    let intent_code = ri16(68) as i32;
-    let dtype = NiftiDType::from_code(ri16(70))?;
+    let intent_code = read_i16(raw, 68, le) as i32;
+    let dtype = NiftiDType::from_code(read_i16(raw, 70, le))?;
     let mut pixdim = [1.0f64; 8];
-    for i in 0..8 {
-        pixdim[i] = rf32(76 + i * 4) as f64;
+    for (i, slot) in pixdim.iter_mut().enumerate() {
+        *slot = read_f32(raw, 76 + i * 4, le) as f64;
     }
-    let vox_offset = (rf32(108) as usize).max(352);
-    let scl_slope = rf32(112) as f64;
-    let scl_inter = rf32(116) as f64;
+    let vox_offset_raw = read_f32(raw, 108, le);
+    if !vox_offset_raw.is_finite()
+        || vox_offset_raw < 0.0
+        || (vox_offset_raw as f64) > (raw.len() as f64)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid NIfTI-1 vox_offset ({vox_offset_raw})"),
+        ));
+    }
+    let vox_offset = (vox_offset_raw as usize).max(352);
+    let scl_slope = read_f32(raw, 112, le) as f64;
+    let scl_inter = read_f32(raw, 116, le) as f64;
     let xyzt_units = raw[123] as i32;
 
+    // Official nifti1.h: db_name[18] is at byte offset 14..32 (extents is 32..36).
     let mut db_name = [0u8; 18];
-    db_name.copy_from_slice(&raw[18..36]);
+    db_name.copy_from_slice(&raw[14..32]);
     let mut descrip = [0u8; 80];
     descrip.copy_from_slice(&raw[148..228]);
     let mut aux_file = [0u8; 24];
     aux_file.copy_from_slice(&raw[228..252]);
 
-    let qform_code = ri16(252) as i32;
-    let sform_code = ri16(254) as i32;
-    let quatern = [rf32(256) as f64, rf32(260) as f64, rf32(264) as f64];
-    let qoffset = [rf32(268) as f64, rf32(272) as f64, rf32(276) as f64];
+    let qform_code = read_i16(raw, 252, le) as i32;
+    let sform_code = read_i16(raw, 254, le) as i32;
+    let quatern = [
+        read_f32(raw, 256, le) as f64,
+        read_f32(raw, 260, le) as f64,
+        read_f32(raw, 264, le) as f64,
+    ];
+    let qoffset = [
+        read_f32(raw, 268, le) as f64,
+        read_f32(raw, 272, le) as f64,
+        read_f32(raw, 276, le) as f64,
+    ];
     let sform: Mat4 = [
-        [rf32(280) as f64, rf32(284) as f64, rf32(288) as f64, rf32(292) as f64],
-        [rf32(296) as f64, rf32(300) as f64, rf32(304) as f64, rf32(308) as f64],
-        [rf32(312) as f64, rf32(316) as f64, rf32(320) as f64, rf32(324) as f64],
+        [
+            read_f32(raw, 280, le) as f64,
+            read_f32(raw, 284, le) as f64,
+            read_f32(raw, 288, le) as f64,
+            read_f32(raw, 292, le) as f64,
+        ],
+        [
+            read_f32(raw, 296, le) as f64,
+            read_f32(raw, 300, le) as f64,
+            read_f32(raw, 304, le) as f64,
+            read_f32(raw, 308, le) as f64,
+        ],
+        [
+            read_f32(raw, 312, le) as f64,
+            read_f32(raw, 316, le) as f64,
+            read_f32(raw, 320, le) as f64,
+            read_f32(raw, 324, le) as f64,
+        ],
         [0.0, 0.0, 0.0, 1.0],
     ];
 
     let affine = if sform_code > 0 {
         sform
     } else if qform_code > 0 {
-        nifti_qform_to_mat4(quatern, qoffset, [pixdim[1], pixdim[2], pixdim[3]], pixdim[0])
+        nifti_qform_to_mat4(
+            quatern,
+            qoffset,
+            [pixdim[1], pixdim[2], pixdim[3]],
+            pixdim[0],
+        )
     } else {
         let mut diag = IDENTITY_MAT4;
         diag[0][0] = if pixdim[1] > 0.0 { pixdim[1] } else { 1.0 };
@@ -410,7 +677,8 @@ fn parse_nifti1(raw: &[u8], le: bool) -> io::Result<NiftiVolume> {
 fn serialize_nifti1(vol: &NiftiVolume) -> io::Result<Vec<u8>> {
     let mut hdr = vec![0u8; 352];
     hdr[0..4].copy_from_slice(&348i32.to_le_bytes());
-    hdr[18..36].copy_from_slice(&vol.db_name);
+    // Official nifti1.h: db_name[18] is at byte offset 14..32 (leaving extents at 32..36 untouched)
+    hdr[14..32].copy_from_slice(&vol.db_name);
     hdr[39] = 0; // dim_info
 
     hdr[40..42].copy_from_slice(&(vol.dims.len() as i16).to_le_bytes());
@@ -425,11 +693,17 @@ fn serialize_nifti1(vol: &NiftiVolume) -> io::Result<Vec<u8>> {
     let (quatern, qoffset, qfac, qpix, has_shear) = mat4_to_nifti_qform(&vol.affine);
     let mut pixdim = vol.pixdim;
     pixdim[0] = qfac;
-    if pixdim[1] <= 0.0 { pixdim[1] = qpix[0]; }
-    if pixdim[2] <= 0.0 { pixdim[2] = qpix[1]; }
-    if pixdim[3] <= 0.0 { pixdim[3] = qpix[2]; }
-    for i in 0..8 {
-        hdr[76 + i * 4..80 + i * 4].copy_from_slice(&(pixdim[i] as f32).to_le_bytes());
+    if pixdim[1] <= 0.0 {
+        pixdim[1] = qpix[0];
+    }
+    if pixdim[2] <= 0.0 {
+        pixdim[2] = qpix[1];
+    }
+    if pixdim[3] <= 0.0 {
+        pixdim[3] = qpix[2];
+    }
+    for (i, &pd) in pixdim.iter().enumerate() {
+        hdr[76 + i * 4..80 + i * 4].copy_from_slice(&(pd as f32).to_le_bytes());
     }
     hdr[108..112].copy_from_slice(&352.0f32.to_le_bytes());
     hdr[112..116].copy_from_slice(&(vol.scl_slope as f32).to_le_bytes());
@@ -438,7 +712,11 @@ fn serialize_nifti1(vol: &NiftiVolume) -> io::Result<Vec<u8>> {
     hdr[148..228].copy_from_slice(&vol.descrip);
     hdr[228..252].copy_from_slice(&vol.aux_file);
 
-    let qcode = if has_shear { 0i16 } else { vol.qform_code.max(1) as i16 };
+    let qcode = if has_shear {
+        0i16
+    } else {
+        vol.qform_code.max(1) as i16
+    };
     let scode = vol.sform_code.max(1) as i16;
     hdr[252..254].copy_from_slice(&qcode.to_le_bytes());
     hdr[254..256].copy_from_slice(&scode.to_le_bytes());
@@ -464,72 +742,102 @@ fn serialize_nifti1(vol: &NiftiVolume) -> io::Result<Vec<u8>> {
 
 fn parse_nifti2(raw: &[u8], le: bool) -> io::Result<NiftiVolume> {
     if raw.len() < 540 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated NIfTI-2 header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated NIfTI-2 header",
+        ));
     }
     if &raw[4..8] != b"n+2\0" && &raw[4..8] != b"ni2\0" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid NIfTI-2 magic"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid NIfTI-2 magic",
+        ));
     }
-    let ri16 = |o: usize| -> i16 {
-        let b: [u8; 2] = raw[o..o + 2].try_into().unwrap();
-        if le { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) }
-    };
-    let ri32 = |o: usize| -> i32 {
-        let b: [u8; 4] = raw[o..o + 4].try_into().unwrap();
-        if le { i32::from_le_bytes(b) } else { i32::from_be_bytes(b) }
-    };
-    let ri64 = |o: usize| -> i64 {
-        let b: [u8; 8] = raw[o..o + 8].try_into().unwrap();
-        if le { i64::from_le_bytes(b) } else { i64::from_be_bytes(b) }
-    };
-    let rf64 = |o: usize| -> f64 {
-        let b: [u8; 8] = raw[o..o + 8].try_into().unwrap();
-        if le { f64::from_le_bytes(b) } else { f64::from_be_bytes(b) }
-    };
 
-    let dtype = NiftiDType::from_code(ri16(12))?;
-    let ndim = ri64(16).clamp(1, 7) as usize;
+    let dtype = NiftiDType::from_code(read_i16(raw, 12, le))?;
+    let ndim = read_i64(raw, 16, le).clamp(1, 7) as usize;
     let mut dims = Vec::with_capacity(ndim);
     for i in 0..ndim {
-        let d = ri64(24 + i * 8);
+        let d = read_i64(raw, 24 + i * 8, le);
         if d <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("non-positive NIfTI-2 dim[{}]={d}", i + 1),
             ));
         }
-        dims.push(d as usize);
+        let d_usize = usize::try_from(d).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "NIfTI-2 dimension overflow")
+        })?;
+        dims.push(d_usize);
     }
 
     let mut pixdim = [1.0f64; 8];
-    for i in 0..8 {
-        pixdim[i] = rf64(104 + i * 8);
+    for (i, slot) in pixdim.iter_mut().enumerate() {
+        *slot = read_f64(raw, 104 + i * 8, le);
     }
-    let vox_offset = (ri64(168).max(544)) as usize;
-    let scl_slope = rf64(176);
-    let scl_inter = rf64(184);
+    let vox_offset_raw = read_i64(raw, 168, le);
+    if vox_offset_raw < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("negative NIfTI-2 vox_offset ({vox_offset_raw})"),
+        ));
+    }
+    let vox_offset = usize::try_from(vox_offset_raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "NIfTI-2 vox_offset overflow"))?
+        .max(544);
+    let scl_slope = read_f64(raw, 176, le);
+    let scl_inter = read_f64(raw, 184, le);
 
     let mut descrip = [0u8; 80];
     descrip.copy_from_slice(&raw[240..320]);
     let mut aux_file = [0u8; 24];
     aux_file.copy_from_slice(&raw[320..344]);
 
-    let qform_code = ri32(344);
-    let sform_code = ri32(348);
-    let quatern = [rf64(352), rf64(360), rf64(368)];
-    let qoffset = [rf64(376), rf64(384), rf64(392)];
+    let qform_code = read_i32(raw, 344, le);
+    let sform_code = read_i32(raw, 348, le);
+    let quatern = [
+        read_f64(raw, 352, le),
+        read_f64(raw, 360, le),
+        read_f64(raw, 368, le),
+    ];
+    let qoffset = [
+        read_f64(raw, 376, le),
+        read_f64(raw, 384, le),
+        read_f64(raw, 392, le),
+    ];
     let sform: Mat4 = [
-        [rf64(400), rf64(408), rf64(416), rf64(424)],
-        [rf64(432), rf64(440), rf64(448), rf64(456)],
-        [rf64(464), rf64(472), rf64(480), rf64(488)],
+        [
+            read_f64(raw, 400, le),
+            read_f64(raw, 408, le),
+            read_f64(raw, 416, le),
+            read_f64(raw, 424, le),
+        ],
+        [
+            read_f64(raw, 432, le),
+            read_f64(raw, 440, le),
+            read_f64(raw, 448, le),
+            read_f64(raw, 456, le),
+        ],
+        [
+            read_f64(raw, 464, le),
+            read_f64(raw, 472, le),
+            read_f64(raw, 480, le),
+            read_f64(raw, 488, le),
+        ],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let intent_code = ri32(504);
-    let xyzt_units = ri32(500);
+    let intent_code = read_i32(raw, 504, le);
+    let xyzt_units = read_i32(raw, 500, le);
 
     let affine = if sform_code > 0 {
         sform
     } else if qform_code > 0 {
-        nifti_qform_to_mat4(quatern, qoffset, [pixdim[1], pixdim[2], pixdim[3]], pixdim[0])
+        nifti_qform_to_mat4(
+            quatern,
+            qoffset,
+            [pixdim[1], pixdim[2], pixdim[3]],
+            pixdim[0],
+        )
     } else {
         let mut diag = IDENTITY_MAT4;
         diag[0][0] = if pixdim[1] > 0.0 { pixdim[1] } else { 1.0 };
@@ -572,11 +880,17 @@ fn serialize_nifti2(vol: &NiftiVolume) -> io::Result<Vec<u8>> {
     let (quatern, qoffset, qfac, qpix, has_shear) = mat4_to_nifti_qform(&vol.affine);
     let mut pixdim = vol.pixdim;
     pixdim[0] = qfac;
-    if pixdim[1] <= 0.0 { pixdim[1] = qpix[0]; }
-    if pixdim[2] <= 0.0 { pixdim[2] = qpix[1]; }
-    if pixdim[3] <= 0.0 { pixdim[3] = qpix[2]; }
-    for i in 0..8 {
-        hdr[104 + i * 8..112 + i * 8].copy_from_slice(&pixdim[i].to_le_bytes());
+    if pixdim[1] <= 0.0 {
+        pixdim[1] = qpix[0];
+    }
+    if pixdim[2] <= 0.0 {
+        pixdim[2] = qpix[1];
+    }
+    if pixdim[3] <= 0.0 {
+        pixdim[3] = qpix[2];
+    }
+    for (i, &pd) in pixdim.iter().enumerate() {
+        hdr[104 + i * 8..112 + i * 8].copy_from_slice(&pd.to_le_bytes());
     }
     hdr[168..176].copy_from_slice(&544i64.to_le_bytes());
     hdr[176..184].copy_from_slice(&vol.scl_slope.to_le_bytes());
@@ -584,7 +898,11 @@ fn serialize_nifti2(vol: &NiftiVolume) -> io::Result<Vec<u8>> {
     hdr[240..320].copy_from_slice(&vol.descrip);
     hdr[320..344].copy_from_slice(&vol.aux_file);
 
-    let qcode = if has_shear { 0i32 } else { vol.qform_code.max(1) };
+    let qcode = if has_shear {
+        0i32
+    } else {
+        vol.qform_code.max(1)
+    };
     let scode = vol.sform_code.max(1);
     hdr[344..348].copy_from_slice(&qcode.to_le_bytes());
     hdr[348..352].copy_from_slice(&scode.to_le_bytes());
@@ -613,13 +931,21 @@ fn extract_voxel_bytes(
     le: bool,
 ) -> io::Result<Vec<u8>> {
     let bpv = dtype.bytes_per_voxel();
-    let count: usize = dims.iter().copied().try_fold(1usize, |acc, d| acc.checked_mul(d)).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "NIfTI dimensions overflow")
+    let count: usize = dims
+        .iter()
+        .copied()
+        .try_fold(1usize, |acc, d| acc.checked_mul(d))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "NIfTI dimensions overflow"))?;
+    let expected = count
+        .checked_mul(bpv)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "NIfTI byte size overflow"))?;
+    let end = vox_offset.checked_add(expected).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NIfTI vox_offset + voxel size overflow",
+        )
     })?;
-    let expected = count.checked_mul(bpv).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "NIfTI byte size overflow")
-    })?;
-    if vox_offset + expected > raw.len() {
+    if end > raw.len() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!(
@@ -630,7 +956,7 @@ fn extract_voxel_bytes(
             ),
         ));
     }
-    let slice = &raw[vox_offset..vox_offset + expected];
+    let slice = &raw[vox_offset..end];
     if le || bpv == 1 {
         Ok(slice.to_vec())
     } else {
@@ -642,5 +968,74 @@ fn extract_voxel_bytes(
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nifti1_db_name_uses_exact_14_to_32_offset_leaving_extents_intact() {
+        let mut vol = NiftiVolume::new(
+            NiftiVersion::Nifti1,
+            vec![2, 2, 2],
+            [1.0, 1.0, 1.0],
+            NiftiDType::U8,
+            IDENTITY_MAT4,
+            vec![0u8; 8],
+        );
+        vol.db_name[..6].copy_from_slice(b"SECRET");
+        let mut bytes = vol
+            .to_uncompressed_bytes(Some(NiftiVersion::Nifti1))
+            .unwrap();
+        assert_eq!(&bytes[14..20], b"SECRET");
+        // Set standard ANALYZE/NIfTI-1 extents=16384 at 32..36 and verify db_name ignores it
+        bytes[32..36].copy_from_slice(&16384i32.to_le_bytes());
+        let parsed = NiftiVolume::parse_uncompressed(&bytes).unwrap();
+        assert_eq!(&parsed.db_name[..6], b"SECRET");
+        assert_eq!(&parsed.db_name[6..], &[0u8; 12]);
+    }
+
+    #[test]
+    fn rejects_overflowing_and_non_finite_vox_offset() {
+        let vol = NiftiVolume::new(
+            NiftiVersion::Nifti1,
+            vec![2, 2, 2],
+            [1.0, 1.0, 1.0],
+            NiftiDType::U8,
+            IDENTITY_MAT4,
+            vec![0u8; 8],
+        );
+        let base = vol
+            .to_uncompressed_bytes(Some(NiftiVersion::Nifti1))
+            .unwrap();
+
+        for bad_off in [f32::MAX, f32::NAN, f32::INFINITY, -10.0] {
+            let mut crafted = base.clone();
+            crafted[108..112].copy_from_slice(&bad_off.to_le_bytes());
+            assert!(
+                NiftiVolume::parse_uncompressed(&crafted).is_err(),
+                "expected rejection for NIfTI-1 vox_offset={bad_off}"
+            );
+        }
+
+        // NIfTI-2 i64::MAX vox_offset
+        let vol2 = NiftiVolume::new(
+            NiftiVersion::Nifti2,
+            vec![2, 2, 2],
+            [1.0, 1.0, 1.0],
+            NiftiDType::U8,
+            IDENTITY_MAT4,
+            vec![0u8; 8],
+        );
+        let mut crafted2 = vol2
+            .to_uncompressed_bytes(Some(NiftiVersion::Nifti2))
+            .unwrap();
+        crafted2[168..176].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert!(NiftiVolume::parse_uncompressed(&crafted2).is_err());
+
+        crafted2[168..176].copy_from_slice(&(-1i64).to_le_bytes());
+        assert!(NiftiVolume::parse_uncompressed(&crafted2).is_err());
     }
 }

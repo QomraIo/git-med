@@ -1,7 +1,7 @@
 mod common;
 
-use std::fs;
 use common::TestTempDir;
+use std::fs;
 
 use common::write_minimal_ome_zarr;
 use git_med::storage::hash::{LfsHash, ObjectHash};
@@ -9,8 +9,8 @@ use git_med::storage::lfs::{
     ingest_lfs_file, lfs_raw_path, read_lfs_pointer, read_lfs_raw_bytes, record_purge_tombstone,
 };
 use git_med::storage::lfs_tree::{
-    collect_lfs_tree_hashes, ingest_lfs_directory, list_lfs_tree_files, materialize_lfs_directory,
-    LfsTreeNode,
+    LfsTreeNode, collect_lfs_tree_hashes, ingest_lfs_directory, list_lfs_tree_files,
+    materialize_lfs_directory,
 };
 use git_med::storage::object::{loose_object_path, read_object, write_object};
 use git_med::storage::packfile::{create_packfile_bytes, unpack_packfile_into};
@@ -110,7 +110,10 @@ fn blake3_whole_file_lfs_and_recursive_merkle_tree_ome_zarr() {
     // Domain separation: manifest bytes start with `GMEDLFSTREE 1\n` and hash via `"lfs-tree <len>\0"`
     let manifest_bytes = fs::read(lfs_raw_path(&layout, &root_blake3)).unwrap();
     assert!(manifest_bytes.starts_with(b"GMEDLFSTREE 1\n"));
-    assert_eq!(LfsHash::hash_lfs_tree_manifest(&manifest_bytes), root_blake3);
+    assert_eq!(
+        LfsHash::hash_lfs_tree_manifest(&manifest_bytes),
+        root_blake3
+    );
     assert_ne!(LfsHash::hash_bytes(&manifest_bytes), root_blake3);
     assert!(LfsTreeNode::parse(&manifest_bytes).is_ok());
 

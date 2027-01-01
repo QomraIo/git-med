@@ -2,8 +2,8 @@ use std::path::Path;
 
 use crate::core::remote::get_remote_in;
 use crate::remote::{GitHttpClient, PushResult};
-use crate::storage::commit::resolve_head;
 use crate::storage::RepoLayout;
+use crate::storage::commit::resolve_head;
 
 pub fn push_in(
     repo_root: &Path,

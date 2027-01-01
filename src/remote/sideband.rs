@@ -24,9 +24,7 @@ pub fn demux_fetch_response(bytes: &[u8]) -> Result<DemuxedFetchResponse, Remote
     let mut shallow_commits = Vec::new();
     let mut in_packfile_section = false;
 
-    while let Some(pkt) = pkt_line::read_pkt_line(&mut cursor)
-        .map_err(|e| RemoteError::PktLine(e.to_string()))?
-    {
+    while let Some(pkt) = pkt_line::read_pkt_line(&mut cursor)? {
         match pkt {
             PktLine::Flush => {
                 if in_packfile_section {
@@ -43,7 +41,7 @@ pub fn demux_fetch_response(bytes: &[u8]) -> Result<DemuxedFetchResponse, Remote
                 if in_packfile_section {
                     match data[0] {
                         1 => packfile.extend_from_slice(&data[1..]),
-                        2 => {} // progress message on sideband channel 2
+                        2 => {}
                         3 => {
                             let err = String::from_utf8_lossy(&data[1..]).trim().to_string();
                             return Err(RemoteError::Protocol(format!("remote error: {err}")));
@@ -59,8 +57,11 @@ pub fn demux_fetch_response(bytes: &[u8]) -> Result<DemuxedFetchResponse, Remote
                         in_packfile_section = true;
                         continue;
                     }
-                    if t == "NAK" || t == "acknowledgments" || t == "shallow-info" || t.starts_with("ACK ") {
-                        // In Protocol v1, raw or sideband pack data immediately follows `NAK`
+                    if t == "NAK"
+                        || t == "acknowledgments"
+                        || t == "shallow-info"
+                        || t.starts_with("ACK ")
+                    {
                         if t == "NAK" {
                             let pos = cursor.position() as usize;
                             if pos < bytes.len() && bytes[pos..].starts_with(b"PACK") {
@@ -82,7 +83,6 @@ pub fn demux_fetch_response(bytes: &[u8]) -> Result<DemuxedFetchResponse, Remote
                     }
                 }
 
-                // Sideband channel 1/2/3 in v1 immediately after NAK
                 match data[0] {
                     1 => {
                         in_packfile_section = true;

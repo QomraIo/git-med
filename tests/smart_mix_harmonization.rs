@@ -1,31 +1,37 @@
 mod common;
 
+use common::{
+    TestTempDir, make_deterministic_3d_mask, make_seg_keys, make_synthetic_nifti,
+    oblique_ras_affine,
+};
 use std::collections::BTreeMap;
 use std::fs;
-use common::{
-    make_deterministic_3d_mask, make_seg_keys, make_synthetic_nifti, oblique_ras_affine,
-    TestTempDir,
-};
 
-use git_med::codecs::nifti::NiftiVersion;
 use common::{init_repo_in, write_minimal_ome_zarr};
+use git_med::codecs::nifti::NiftiVersion;
 use git_med::core::add::add_in;
 use git_med::core::commit::commit_in;
 use git_med::core::purge::purge_path_in;
 use git_med::smart::meta::read_json_from_tree;
 use git_med::smart::mix::{
-    commit_resolutions, inspect_resolutions, mix_commits, ConflictStrategy, MixSource,
+    ConflictStrategy, MixSource, commit_resolutions, inspect_resolutions, mix_commits,
 };
 use git_med::smart::segmentation::SegmentationType;
+use git_med::storage::RepoLayout;
 use git_med::storage::commit::load_tree_from_commit;
 use git_med::storage::lfs::is_lfs_purged;
-use git_med::storage::RepoLayout;
 
 #[test]
 fn three_cohort_heterogeneous_smart_mix_and_goal_driven_harmonization() {
     let shared_sub = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb";
     let only_b_sub = "cccccccc-2222-4333-8444-dddddddddddd";
-    let vol = make_synthetic_nifti(NiftiVersion::Nifti1, [6, 6, 4], oblique_ras_affine(), 1.0, 0.0);
+    let vol = make_synthetic_nifti(
+        NiftiVersion::Nifti1,
+        [6, 6, 4],
+        oblique_ras_affine(),
+        1.0,
+        0.0,
+    );
 
     // Cohort A: Glioma (segmentation_keys: 0=bg, 1=glioma_core, 2=edema) + 1 purged scan
     let dir_a = TestTempDir::new("mix_cohort_a");
@@ -56,7 +62,8 @@ fn three_cohort_heterogeneous_smart_mix_and_goal_driven_harmonization() {
         .unwrap();
 
     add_in(&dir_a.path, &[]).unwrap();
-    let purged_blake3 = purge_path_in(&dir_a.path, &scan_a_purged, Some("gdpr_test".into())).unwrap();
+    let purged_blake3 =
+        purge_path_in(&dir_a.path, &scan_a_purged, Some("gdpr_test".into())).unwrap();
     let commit_a = commit_in(&dir_a.path, "Cohort A glioma", Some("alice")).unwrap();
 
     // Cohort B: Metastasis (divergent segmentation_keys: 0=bg, 1=metastasis_lesion) on shared + new subject
@@ -140,10 +147,18 @@ fn three_cohort_heterogeneous_smart_mix_and_goal_driven_harmonization() {
 
     let mixed_tree = load_tree_from_commit(&target_layout, &mix_res.commit_hash).unwrap();
     // Primary un-scoped `segmentation_keys.json` removed; replaced by 2 scoped `segmentation_keys_<short_id>.json`
-    assert!(mixed_tree.get_path("segmentation/segmentation_keys.json").is_none());
+    assert!(
+        mixed_tree
+            .get_path("segmentation/segmentation_keys.json")
+            .is_none()
+    );
     for sk_rep in &mix_res.segmentation_keys {
         assert!(mixed_tree.get_path(&sk_rep.key_file).is_some());
-        assert!(mixed_tree.get_path(sk_rep.relations_file.as_ref().unwrap()).is_some());
+        assert!(
+            mixed_tree
+                .get_path(sk_rep.relations_file.as_ref().unwrap())
+                .is_some()
+        );
         assert!(sk_rep.provenance.as_ref().unwrap().contains('@'));
         assert!(sk_rep.provenance.as_ref().unwrap().contains('#'));
     }

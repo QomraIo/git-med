@@ -1,6 +1,10 @@
+//! High-level repository commands (`init`, `add`, `commit`, `branch`, `view`, `merge`, `mix`,
+//! `purge`, `remote`, `clone`, `download`, `push`, `pull`, `auth`) and Qomra environment config.
+
 pub mod add;
 pub mod branch;
 pub mod commit;
+pub mod env_config;
 pub mod init;
 pub mod merge;
 pub mod mix;

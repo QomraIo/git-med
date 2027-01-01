@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::smart::schema::SmartManifest;
 use crate::storage::RepoLayout;
+use crate::storage::object::atomic_write_replace;
 use crate::views::traits::StandardId;
 
 /// Initialize a fresh SMART v0.1.0-rc `.git-med` repository at `repo_path`.
@@ -14,7 +15,10 @@ pub fn init_at(repo_path: &Path, view: Option<&str>) -> Result<RepoLayout, Strin
     fs::create_dir_all(repo_path).map_err(|e| format!("failed to create directory: {e}"))?;
     let layout = RepoLayout::worktree(repo_path);
     if layout.exists() {
-        return Err(format!(".git-med already exists in '{}'", repo_path.display()));
+        return Err(format!(
+            ".git-med already exists in '{}'",
+            repo_path.display()
+        ));
     }
 
     layout
@@ -28,7 +32,7 @@ pub fn init_at(repo_path: &Path, view: Option<&str>) -> Result<RepoLayout, Strin
             let bytes = SmartManifest::default()
                 .to_pretty_json()
                 .map_err(|e| e.to_string())?;
-            fs::write(&manifest_path, bytes).map_err(|e| e.to_string())?;
+            atomic_write_replace(&manifest_path, &bytes).map_err(|e| e.to_string())?;
         }
     }
 
@@ -47,7 +51,9 @@ pub fn init_cli(args: &[String]) {
                 i += 2;
             }
             s if s.starts_with("--view=") => {
-                view = Some(s.strip_prefix("--view=").unwrap().to_string());
+                if let Some(v) = s.strip_prefix("--view=") {
+                    view = Some(v.to_string());
+                }
                 i += 1;
             }
             s if !s.starts_with('-') && target.is_none() => {

@@ -4,8 +4,8 @@ use std::io;
 
 use crate::smart::meta::{read_json_from_tree, resolve_effective_meta_in_tree};
 use crate::smart::schema::parse_payload_coordinates;
-use crate::storage::tree::{EntryKind, TreeNode};
 use crate::storage::RepoLayout;
+use crate::storage::tree::{EntryKind, TreeNode};
 
 /// Path-segment prefix selector supporting optional trailing `/*` ONLY (e.g. `"data/*"`, `"data/raw"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,14 +19,20 @@ impl SourcePattern {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('/') {
-            return Err(format!("invalid source pattern '{raw}': must be a relative path"));
+            return Err(format!(
+                "invalid source pattern '{raw}': must be a relative path"
+            ));
         }
         if trimmed.contains("..") || trimmed.contains('?') || trimmed.contains("**") {
-            return Err(format!("invalid source pattern '{raw}': forbidden glob token"));
+            return Err(format!(
+                "invalid source pattern '{raw}': forbidden glob token"
+            ));
         }
         let parts: Vec<&str> = trimmed.split('/').collect();
         if parts.iter().any(|s| s.is_empty()) {
-            return Err(format!("invalid source pattern '{raw}': empty path segment"));
+            return Err(format!(
+                "invalid source pattern '{raw}': empty path segment"
+            ));
         }
         let mut wildcard_tail = false;
         let mut segments = Vec::new();
@@ -72,10 +78,8 @@ impl SourcePattern {
             }
         }
         if self.wildcard_tail {
-            // Trailing `*` matches everything at that level and deeper
             path_segs.len() >= self.segments.len()
         } else {
-            // Exact prefix at segment boundary (`data/raw` matches `data/raw` and `data/raw/...`)
             true
         }
     }
@@ -100,6 +104,17 @@ pub struct ExplicitRelations {
 pub struct ResolvedRelations {
     pub explicit: bool,
     pub target_paths: Vec<String>,
+}
+
+/// Check if `candidate_path` is targeted by an `ExplicitRelations` document (used for binding
+/// scoped `segmentation_keys_<short_id>.json.relations.json` schemas during validation).
+pub fn explicit_relations_matches_path(
+    rel: &ExplicitRelations,
+    src_path: &str,
+    candidate_path: &str,
+) -> io::Result<bool> {
+    let resolved = evaluate_explicit(rel, src_path, &[candidate_path.to_string()])?;
+    Ok(resolved.target_paths.iter().any(|p| p == candidate_path))
 }
 
 /// Resolve all payload files related to `file_rel_path` in `root` according to SMART v0.1.0-rc Section 3:
@@ -206,8 +221,15 @@ fn evaluate_explicit(
         }
     }
 
+    // Apply `exclude` AND `exclude_sources` strictly AFTER `targets`/`include` so exclusions always win!
     if !rel.exclude.is_empty() {
         let exc_pats = parse_pattern_list(&rel.exclude)?;
+        selected.retain(|cand| !exc_pats.iter().any(|p| p.matches_path(cand)));
+    }
+    if let Some(ref exc_srcs) = rel.exclude_sources
+        && !exc_srcs.is_empty()
+    {
+        let exc_pats = parse_pattern_list(exc_srcs)?;
         selected.retain(|cand| !exc_pats.iter().any(|p| p.matches_path(cand)));
     }
 
@@ -280,15 +302,35 @@ fn coordinates_match_implicit(
     if src.subject != cand.subject {
         return false;
     }
-    if let Some(ref st) = src.study {
-        if cand.study.as_ref() != Some(st) {
-            return false;
-        }
+    if let Some(ref st) = src.study
+        && cand.study.as_ref() != Some(st)
+    {
+        return false;
     }
-    if let Some(ref se) = src.series {
-        if cand.series.as_ref() != Some(se) {
-            return false;
-        }
+    if let Some(ref se) = src.series
+        && cand.series.as_ref() != Some(se)
+    {
+        return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_relations_applies_exclude_sources_after_include() {
+        let rel = ExplicitRelations {
+            include: vec!["data/*".to_string()],
+            exclude_sources: Some(vec!["data/open".to_string()]),
+            ..Default::default()
+        };
+        let payloads = vec![
+            "data/raw/sub/s1/a.nii.gz".to_string(),
+            "data/open/sub/s1/b.nii.gz".to_string(),
+        ];
+        let res = evaluate_explicit(&rel, "segmentation/src/sub/s1/m.nii.gz", &payloads).unwrap();
+        assert_eq!(res.target_paths, vec!["data/raw/sub/s1/a.nii.gz"]);
+    }
 }

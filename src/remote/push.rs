@@ -1,5 +1,6 @@
 use std::io::Cursor;
 
+use crate::core::env_config::USER_AGENT;
 use crate::remote::pkt_line::{self, PktLine};
 use crate::remote::types::{PushRefUpdateResult, RemoteError};
 use crate::storage::hash::ObjectHash;
@@ -14,7 +15,7 @@ pub fn build_push_request(
         .map(|h| h.to_hex())
         .unwrap_or_else(|| ObjectHash::ZERO.to_hex());
     let cmd_line = format!(
-        "{} {} {}\0report-status side-band-64k agent=git-med/0.2.0\n",
+        "{} {} {}\0report-status side-band-64k agent={USER_AGENT}\n",
         old_hex,
         new_hash.to_hex(),
         ref_name
@@ -31,9 +32,7 @@ pub fn parse_push_response(bytes: &[u8]) -> Result<Vec<PushRefUpdateResult>, Rem
     let mut cursor = Cursor::new(bytes);
     let mut report_text = String::new();
 
-    while let Some(pkt) = pkt_line::read_pkt_line(&mut cursor)
-        .map_err(|e| RemoteError::PktLine(e.to_string()))?
-    {
+    while let Some(pkt) = pkt_line::read_pkt_line(&mut cursor)? {
         match pkt {
             PktLine::Flush => break,
             PktLine::Data(data) if !data.is_empty() => match data[0] {
@@ -57,7 +56,9 @@ pub fn parse_push_response(bytes: &[u8]) -> Result<Vec<PushRefUpdateResult>, Rem
         }
         if let Some(rest) = t.strip_prefix("unpack ") {
             if rest.trim() != "ok" {
-                return Err(RemoteError::Protocol(format!("remote unpack failed: {rest}")));
+                return Err(RemoteError::Protocol(format!(
+                    "remote unpack failed: {rest}"
+                )));
             }
         } else if let Some(ref_name) = t.strip_prefix("ok ") {
             updates.push(PushRefUpdateResult {

@@ -9,17 +9,29 @@ use crate::storage::{ObjectType, RepoLayout};
 /// Maximum single decompressed Git DAG object size (256 MiB guard against zip bombs; large binaries live in LFS).
 const MAX_PACK_OBJECT_BYTES: usize = 256 * 1024 * 1024;
 
+/// Maximum object count permitted in a single packfile (DoS / OOM guard).
+pub const MAX_PACK_OBJECTS: usize = 1_000_000;
+
+/// Maximum cumulative decompressed bytes across all objects in a single packfile (2 GiB guard).
+pub const MAX_TOTAL_PACK_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Encode a Git Packfile v2 stream ("PACK" v2) with a **32-byte SHA-256 trailer**
 /// computed over all preceding packfile bytes. Shared by both `git-med` CLI and `git-med-forge`.
 pub fn create_packfile_bytes(objects: &[(ObjectType, &[u8])]) -> io::Result<Vec<u8>> {
     if objects.is_empty() {
         return Ok(Vec::new());
     }
+    let count = u32::try_from(objects.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "packfile object count exceeds u32::MAX",
+        )
+    })?;
 
     let mut buf = Vec::new();
     buf.extend_from_slice(b"PACK");
     buf.extend_from_slice(&2u32.to_be_bytes());
-    buf.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&count.to_be_bytes());
 
     for (obj_type, body) in objects {
         let type_id = obj_type.packfile_type_id();
@@ -49,8 +61,8 @@ pub fn create_packfile_bytes(objects: &[(ObjectType, &[u8])]) -> io::Result<Vec<
 }
 
 /// Verify the 32-byte SHA-256 packfile trailer AND unpack all base objects atomically into `layout`.
-/// Rejects corrupted trailers, truncated/extra bytes, delta objects, and oversized entries BEFORE
-/// writing any object into `.git-med/objects/`.
+/// Rejects corrupted trailers, truncated/extra bytes, delta objects, excessive object counts,
+/// and oversized single/cumulative entries BEFORE writing any object into `.git-med/objects/`.
 pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Result<Vec<ObjectHash>> {
     if pack_bytes.is_empty() {
         return Ok(Vec::new());
@@ -69,7 +81,7 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Resul
             format!("invalid packfile magic: {:?}", &pack_bytes[0..4]),
         ));
     }
-    let version = u32::from_be_bytes(pack_bytes[4..8].try_into().unwrap());
+    let version = u32::from_be_bytes([pack_bytes[4], pack_bytes[5], pack_bytes[6], pack_bytes[7]]);
     if version != 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -79,9 +91,8 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Resul
 
     // 2. Verify trailing 32-byte SHA-256 checksum BEFORE writing any object!
     let data_end = pack_bytes.len() - 32;
-    let expected_trailer = ObjectHash::from_slice(&pack_bytes[data_end..]).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("invalid trailer: {e}"))
-    })?;
+    let expected_trailer = ObjectHash::from_slice(&pack_bytes[data_end..])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid trailer: {e}")))?;
     let computed_trailer = ObjectHash::hash_raw(&pack_bytes[..data_end]);
     if computed_trailer != expected_trailer {
         return Err(io::Error::new(
@@ -94,9 +105,27 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Resul
     }
 
     // 3. Parse and decompress ALL entries into memory first for all-or-nothing atomicity
-    let num_objects = u32::from_be_bytes(pack_bytes[8..12].try_into().unwrap()) as usize;
+    let num_objects =
+        u32::from_be_bytes([pack_bytes[8], pack_bytes[9], pack_bytes[10], pack_bytes[11]]) as usize;
+    if num_objects > MAX_PACK_OBJECTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("packfile object count {num_objects} exceeds maximum {MAX_PACK_OBJECTS}"),
+        ));
+    }
+    let available_entry_bytes = data_end.saturating_sub(12);
+    if num_objects > available_entry_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "packfile claims {num_objects} objects but only {available_entry_bytes} payload bytes exist"
+            ),
+        ));
+    }
+
     let mut offset = 12usize;
-    let mut decoded: Vec<(ObjectType, Vec<u8>)> = Vec::with_capacity(num_objects);
+    let mut decoded: Vec<(ObjectType, Vec<u8>)> = Vec::with_capacity(num_objects.min(1024));
+    let mut total_decompressed: u64 = 0;
 
     for _ in 0..num_objects {
         if offset >= data_end {
@@ -131,6 +160,20 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Resul
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("packfile object size {size} exceeds maximum {MAX_PACK_OBJECT_BYTES}"),
+            ));
+        }
+        let next_total = total_decompressed.checked_add(size as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cumulative packfile decompressed size overflow",
+            )
+        })?;
+        if next_total > MAX_TOTAL_PACK_DECOMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cumulative packfile decompressed size {next_total} exceeds maximum {MAX_TOTAL_PACK_DECOMPRESSED_BYTES}"
+                ),
             ));
         }
 
@@ -172,7 +215,7 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Resul
                     io::Error::new(io::ErrorKind::InvalidData, format!("zlib error: {e}"))
                 })?;
             let written = (decompress.total_out() - before_out) as usize;
-            if out.len() + written > size {
+            if out.len().saturating_add(written) > size {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "decompressed payload exceeds declared object size",
@@ -196,9 +239,13 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Resul
         if out.len() != size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("decompressed size mismatch: expected {size}, got {}", out.len()),
+                format!(
+                    "decompressed size mismatch: expected {size}, got {}",
+                    out.len()
+                ),
             ));
         }
+        total_decompressed = next_total;
         decoded.push((obj_type, out));
     }
 
@@ -217,4 +264,48 @@ pub fn unpack_packfile_into(pack_bytes: &[u8], layout: &RepoLayout) -> io::Resul
         hashes.push(write_object(layout, obj_type, &body)?);
     }
     Ok(hashes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn rejects_oom_num_objects_without_allocating() {
+        let dir = TempDir::new().unwrap();
+        let layout = RepoLayout::worktree(dir.path());
+        layout.scaffold("SMART", "main").unwrap();
+
+        // Craft a 44-byte valid-trailer packfile claiming 0xFFFF_FFFF objects
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(b"PACK");
+        crafted.extend_from_slice(&2u32.to_be_bytes());
+        crafted.extend_from_slice(&u32::MAX.to_be_bytes());
+        let trailer = ObjectHash::hash_raw(&crafted);
+        crafted.extend_from_slice(trailer.as_bytes());
+        assert_eq!(crafted.len(), 44);
+
+        let err = unpack_packfile_into(&crafted, &layout).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn rejects_num_objects_exceeding_payload_bytes() {
+        let dir = TempDir::new().unwrap();
+        let layout = RepoLayout::worktree(dir.path());
+        layout.scaffold("SMART", "main").unwrap();
+
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(b"PACK");
+        crafted.extend_from_slice(&2u32.to_be_bytes());
+        crafted.extend_from_slice(&500u32.to_be_bytes());
+        let trailer = ObjectHash::hash_raw(&crafted);
+        crafted.extend_from_slice(trailer.as_bytes());
+
+        let err = unpack_packfile_into(&crafted, &layout).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("payload bytes exist"));
+    }
 }

@@ -17,7 +17,10 @@ impl fmt::Display for HashError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidLength { expected, actual } => {
-                write!(f, "invalid digest length: expected {expected} bytes, got {actual}")
+                write!(
+                    f,
+                    "invalid digest length: expected {expected} bytes, got {actual}"
+                )
             }
             Self::InvalidHex(msg) => write!(f, "invalid hex digest: {msg}"),
         }
@@ -34,18 +37,38 @@ fn bytes_to_hex(bytes: &[u8; 32]) -> String {
     s
 }
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn hex_to_bytes(hex: &str) -> Result<[u8; 32], HashError> {
     let trimmed = hex.trim();
-    if trimmed.len() != 64 {
+    let raw = trimmed.as_bytes();
+    if raw.len() != 64 {
         return Err(HashError::InvalidLength {
             expected: 32,
-            actual: trimmed.len() / 2,
+            actual: raw.len() / 2,
         });
     }
+    if !trimmed.is_ascii() {
+        return Err(HashError::InvalidHex(format!(
+            "non-ASCII characters in hex digest: '{trimmed}'"
+        )));
+    }
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
-            .map_err(|e| HashError::InvalidHex(format!("{e}: '{trimmed}'")))?;
+    let (pairs, _) = raw.as_chunks::<2>();
+    for (slot, pair) in out.iter_mut().zip(pairs) {
+        let hi = hex_nibble(pair[0])
+            .ok_or_else(|| HashError::InvalidHex(format!("invalid hex digit in '{trimmed}'")))?;
+        let lo = hex_nibble(pair[1])
+            .ok_or_else(|| HashError::InvalidHex(format!("invalid hex digit in '{trimmed}'")))?;
+        *slot = (hi << 4) | lo;
     }
     Ok(out)
 }
@@ -243,5 +266,34 @@ impl<'de> Deserialize<'de> for LfsHash {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         Self::from_hex(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_ascii_64_byte_strings_without_panicking() {
+        // 32 two-byte UTF-8 chars == 64 UTF-8 bytes; previously panicked on char-boundary slice!
+        let multi_2 = "é".repeat(32);
+        assert_eq!(multi_2.len(), 64);
+        assert!(ObjectHash::from_hex(&multi_2).is_err());
+        assert!(LfsHash::from_hex(&multi_2).is_err());
+
+        // 16 four-byte emoji chars == 64 UTF-8 bytes
+        let multi_4 = "🔥".repeat(16);
+        assert_eq!(multi_4.len(), 64);
+        assert!(ObjectHash::from_hex(&multi_4).is_err());
+
+        // 1 ASCII char + multibyte char landing mid-char on byte index 2
+        let mixed = format!("aé{}", "0".repeat(61));
+        assert_eq!(mixed.len(), 64);
+        assert!(ObjectHash::from_hex(&mixed).is_err());
+
+        // Valid uppercase & lowercase hex round-trips cleanly
+        let valid = "aB".repeat(32);
+        let parsed = ObjectHash::from_hex(&valid).unwrap();
+        assert_eq!(parsed.to_hex(), "ab".repeat(32));
     }
 }

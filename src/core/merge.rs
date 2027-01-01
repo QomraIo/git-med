@@ -1,14 +1,16 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::core::env_config::resolve_author;
 use crate::smart::mix::ConflictStrategy;
+use crate::storage::RepoLayout;
 use crate::storage::commit::{
-    find_merge_base, is_ancestor, load_tree_from_commit, read_branch_ref, resolve_head,
-    write_branch_ref, Commit,
+    Commit, find_merge_base, is_ancestor, load_tree_from_commit, read_branch_ref, resolve_head,
+    write_branch_ref,
 };
 use crate::storage::hash::ObjectHash;
+use crate::storage::object::atomic_write_replace;
 use crate::storage::tree::TreeNode;
-use crate::storage::RepoLayout;
 use crate::views::materialize_tree_into_view;
 use crate::views::traits::ConvertContext;
 
@@ -26,7 +28,9 @@ pub fn merge_in(
         .or_else(|| ObjectHash::from_hex(source_branch).ok())
         .ok_or_else(|| format!("branch or commit '{source_branch}' not found"))?;
 
-    if head_commit == incoming_commit || is_ancestor(&layout, &incoming_commit, &head_commit).unwrap_or(false) {
+    if head_commit == incoming_commit
+        || is_ancestor(&layout, &incoming_commit, &head_commit).unwrap_or(false)
+    {
         return Ok(head_commit);
     }
 
@@ -36,14 +40,20 @@ pub fn merge_in(
             let short = sym.strip_prefix("refs/heads/").unwrap_or(sym);
             write_branch_ref(&layout, short, &incoming_commit).map_err(|e| e.to_string())?;
         } else {
-            std::fs::write(layout.head_path(), format!("{}\n", incoming_commit.to_hex()))
-                .map_err(|e| e.to_string())?;
+            let head_path = layout.head_path();
+            atomic_write_replace(
+                &head_path,
+                format!("{}\n", incoming_commit.to_hex()).as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
         }
-        let mut tree = load_tree_from_commit(&layout, &incoming_commit).map_err(|e| e.to_string())?;
+        let mut tree =
+            load_tree_from_commit(&layout, &incoming_commit).map_err(|e| e.to_string())?;
         let view_name = layout.read_view_name().map_err(|e| e.to_string())?;
         let ctx = ConvertContext::for_repo(&layout, Some(incoming_commit));
         materialize_tree_into_view(&layout, &mut tree, &view_name, repo_root, &ctx)?;
-        tree.save_index(&layout.index_path()).map_err(|e| e.to_string())?;
+        tree.save_index(&layout.index_path())
+            .map_err(|e| e.to_string())?;
         return Ok(incoming_commit);
     }
 
@@ -59,7 +69,7 @@ pub fn merge_in(
     let commit = Commit::new(
         tree_hash,
         vec![head_commit, incoming_commit],
-        std::env::var("USER").unwrap_or_else(|_| "git-med".to_string()),
+        resolve_author(None),
         format!("Merge '{source_branch}'"),
     );
     let new_commit = commit.write(&layout).map_err(|e| e.to_string())?;
@@ -68,14 +78,17 @@ pub fn merge_in(
         let short = sym.strip_prefix("refs/heads/").unwrap_or(sym);
         write_branch_ref(&layout, short, &new_commit).map_err(|e| e.to_string())?;
     } else {
-        std::fs::write(layout.head_path(), format!("{}\n", new_commit.to_hex()))
+        let head_path = layout.head_path();
+        atomic_write_replace(&head_path, format!("{}\n", new_commit.to_hex()).as_bytes())
             .map_err(|e| e.to_string())?;
     }
 
     let view_name = layout.read_view_name().map_err(|e| e.to_string())?;
     let ctx = ConvertContext::for_repo(&layout, Some(new_commit));
     materialize_tree_into_view(&layout, &mut merged, &view_name, repo_root, &ctx)?;
-    merged.save_index(&layout.index_path()).map_err(|e| e.to_string())?;
+    merged
+        .save_index(&layout.index_path())
+        .map_err(|e| e.to_string())?;
     Ok(new_commit)
 }
 
@@ -142,7 +155,9 @@ pub fn merge_cli(args: &[String]) {
         match a.as_str() {
             "--left" => strategy = ConflictStrategy::Left,
             "--right" => strategy = ConflictStrategy::Right,
-            other if !other.starts_with('-') && branch.is_none() => branch = Some(other.to_string()),
+            other if !other.starts_with('-') && branch.is_none() => {
+                branch = Some(other.to_string())
+            }
             _ => {}
         }
     }

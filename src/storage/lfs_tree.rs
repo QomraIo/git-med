@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use tempfile::Builder as TempBuilder;
 
 use crate::storage::hash::{LfsHash, ObjectHash};
 use crate::storage::lfs::{
-    has_lfs_raw, is_lfs_purged, lfs_raw_path, materialize_lfs_file, store_lfs_raw_file, LfsPointer,
+    LfsPointer, has_lfs_raw, is_lfs_purged, lfs_raw_path, materialize_lfs_file, store_lfs_raw_file,
 };
-use crate::storage::object::{atomic_write_bytes, write_object};
-use crate::storage::{ObjectType, RepoLayout};
+use crate::storage::object::{atomic_write_immutable, write_object};
+use crate::storage::{MAX_TREE_DEPTH, ObjectType, RepoLayout, validate_tree_entry_name};
 
 const LFS_TREE_HEADER: &str = "GMEDLFSTREE 1";
 
@@ -57,7 +58,12 @@ impl LfsTreeNode {
                 LfsTreeEntryKind::Dir => 'D',
                 LfsTreeEntryKind::File => 'F',
             };
-            let line = format!("{tag} {} {}\0{}\n", entry.size, entry.hash.to_hex(), entry.name);
+            let line = format!(
+                "{tag} {} {}\0{}\n",
+                entry.size,
+                entry.hash.to_hex(),
+                entry.name
+            );
             out.extend_from_slice(line.as_bytes());
         }
         out
@@ -65,9 +71,9 @@ impl LfsTreeNode {
 
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         let mut lines = bytes.split(|&b| b == b'\n');
-        let first = lines.next().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "empty LFS tree manifest")
-        })?;
+        let first = lines
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty LFS tree manifest"))?;
         if first != LFS_TREE_HEADER.as_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -92,12 +98,8 @@ impl LfsTreeNode {
             let name = std::str::from_utf8(&line[nul + 1..]).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 LFS tree entry name")
             })?;
-            if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsafe entry name '{}' in LFS tree", name),
-                ));
-            }
+            validate_tree_entry_name(name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let mut parts = meta.split_whitespace();
             let tag = parts.next().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing kind tag in LFS tree")
@@ -119,10 +121,16 @@ impl LfsTreeNode {
                 }
             };
             let size = size_s.parse::<u64>().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("invalid size '{}'", size_s))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid size '{}'", size_s),
+                )
             })?;
             let hash = LfsHash::from_hex(hash_s).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("invalid BLAKE3 hash: {}", e))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BLAKE3 hash: {}", e),
+                )
             })?;
             entries.insert(
                 name.to_string(),
@@ -163,9 +171,11 @@ pub fn write_lfs_tree_node(layout: &RepoLayout, node: &LfsTreeNode) -> io::Resul
     if dst.is_file() {
         return Ok(hash);
     }
-    let parent = dst.parent().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "invalid path"))?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid path"))?;
     fs::create_dir_all(parent)?;
-    atomic_write_bytes(parent, &dst, &body)?;
+    atomic_write_immutable(parent, &dst, &body)?;
     Ok(hash)
 }
 
@@ -193,8 +203,25 @@ pub fn read_lfs_tree_node(layout: &RepoLayout, hash: &LfsHash) -> io::Result<Lfs
 }
 
 /// Recursively ingest an atomic directory (e.g., `slide.ome.zarr/`) into the BLAKE3 LFS store.
-/// Rejects symlinks to prevent directory escape attacks.
-pub fn ingest_lfs_directory_tree(layout: &RepoLayout, dir_path: &Path) -> io::Result<(LfsHash, u64)> {
+/// Rejects symlinks to prevent directory escape attacks and caps recursion depth.
+pub fn ingest_lfs_directory_tree(
+    layout: &RepoLayout,
+    dir_path: &Path,
+) -> io::Result<(LfsHash, u64)> {
+    ingest_lfs_directory_tree_depth(layout, dir_path, 0)
+}
+
+fn ingest_lfs_directory_tree_depth(
+    layout: &RepoLayout,
+    dir_path: &Path,
+    depth: usize,
+) -> io::Result<(LfsHash, u64)> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("atomic LFS directory exceeds maximum depth {MAX_TREE_DEPTH}"),
+        ));
+    }
     let mut node = LfsTreeNode::new();
     let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
     for entry in fs::read_dir(dir_path)? {
@@ -205,15 +232,21 @@ pub fn ingest_lfs_directory_tree(layout: &RepoLayout, dir_path: &Path) -> io::Re
     raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path) in raw_entries {
+        validate_tree_entry_name(&name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let sym_meta = fs::symlink_metadata(&path)?;
         if sym_meta.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("symlinks are not permitted inside atomic LFS directory: {}", path.display()),
+                format!(
+                    "symlinks are not permitted inside atomic LFS directory: {}",
+                    path.display()
+                ),
             ));
         }
         if sym_meta.is_dir() {
-            let (child_hash, child_size) = ingest_lfs_directory_tree(layout, &path)?;
+            let (child_hash, child_size) =
+                ingest_lfs_directory_tree_depth(layout, &path, depth + 1)?;
             node.entries.insert(
                 name.clone(),
                 LfsTreeEntry {
@@ -272,18 +305,34 @@ pub fn collect_lfs_tree_hashes(
     out_hashes: &mut Vec<LfsHash>,
     seen: &mut HashSet<LfsHash>,
 ) -> io::Result<()> {
+    collect_lfs_tree_hashes_depth(layout, root_hash, out_hashes, seen, 0)
+}
+
+fn collect_lfs_tree_hashes_depth(
+    layout: &RepoLayout,
+    root_hash: &LfsHash,
+    out_hashes: &mut Vec<LfsHash>,
+    seen: &mut HashSet<LfsHash>,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LFS tree recursion exceeds maximum depth {MAX_TREE_DEPTH}"),
+        ));
+    }
     if !seen.insert(*root_hash) {
         return Ok(());
     }
     out_hashes.push(*root_hash);
-    if !has_lfs_raw(layout, root_hash) {
+    if !has_lfs_raw(layout, root_hash) || is_lfs_purged(layout, root_hash) {
         return Ok(());
     }
     let node = read_lfs_tree_node(layout, root_hash)?;
     for entry in node.entries.values() {
         match entry.kind {
             LfsTreeEntryKind::Dir => {
-                collect_lfs_tree_hashes(layout, &entry.hash, out_hashes, seen)?;
+                collect_lfs_tree_hashes_depth(layout, &entry.hash, out_hashes, seen, depth + 1)?;
             }
             LfsTreeEntryKind::File => {
                 if seen.insert(entry.hash) {
@@ -303,7 +352,7 @@ pub fn list_lfs_tree_files(
 ) -> io::Result<Vec<FlatLfsTreeFile>> {
     let mut out = Vec::new();
     let norm_prefix = prefix.trim_matches('/');
-    list_lfs_tree_files_rec(layout, root_hash, "", norm_prefix, &mut out)?;
+    list_lfs_tree_files_rec(layout, root_hash, "", norm_prefix, &mut out, 0)?;
     Ok(out)
 }
 
@@ -313,7 +362,14 @@ fn list_lfs_tree_files_rec(
     cur_rel: &str,
     filter_prefix: &str,
     out: &mut Vec<FlatLfsTreeFile>,
+    depth: usize,
 ) -> io::Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LFS tree recursion exceeds maximum depth {MAX_TREE_DEPTH}"),
+        ));
+    }
     let node = read_lfs_tree_node(layout, node_hash)?;
     for entry in node.entries.values() {
         let child_rel = if cur_rel.is_empty() {
@@ -330,7 +386,14 @@ fn list_lfs_tree_files_rec(
         }
         match entry.kind {
             LfsTreeEntryKind::Dir => {
-                list_lfs_tree_files_rec(layout, &entry.hash, &child_rel, filter_prefix, out)?;
+                list_lfs_tree_files_rec(
+                    layout,
+                    &entry.hash,
+                    &child_rel,
+                    filter_prefix,
+                    out,
+                    depth + 1,
+                )?;
             }
             LfsTreeEntryKind::File => {
                 if filter_prefix.is_empty()
@@ -349,7 +412,8 @@ fn list_lfs_tree_files_rec(
     Ok(())
 }
 
-/// Atomically materialize an entire `LfsTreeNode` directory into `dst_dir` (temp dir -> verify all chunks -> rename).
+/// Atomically materialize an entire `LfsTreeNode` directory into `dst_dir`
+/// (stage into RAII temp dir -> swap with backup rollback so `dst_dir` is never lost on failure).
 pub fn materialize_lfs_directory(
     layout: &RepoLayout,
     root_hash: &LfsHash,
@@ -367,26 +431,53 @@ pub fn materialize_lfs_directory_subpath(
 ) -> io::Result<()> {
     let clean_sub = subpath.trim_matches('/');
     if clean_sub.is_empty() {
-        let parent = dst_dir.parent().unwrap_or_else(|| Path::new("."));
+        let parent = dst_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let stage_dir = parent.join(format!(
-            ".zarr-stage.{}.{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        fs::create_dir_all(&stage_dir)?;
-        let res = extract_node_rec(layout, root_hash, &stage_dir);
-        if let Err(e) = res {
-            let _ = fs::remove_dir_all(&stage_dir);
+        let stage_guard = TempBuilder::new()
+            .prefix(".zarr-stage.")
+            .tempdir_in(parent)?;
+        extract_node_rec(layout, root_hash, stage_guard.path(), 0)?;
+        let stage_path = stage_guard.keep();
+
+        // Safe swap: if dst_dir already exists, move it to a sibling backup first;
+        // restore backup if moving stage_path -> dst_dir fails.
+        let backup_path = if dst_dir.exists() {
+            let bak = parent.join(format!(
+                ".zarr-backup.{}.{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            if let Err(e) = fs::rename(dst_dir, &bak) {
+                let _ = fs::remove_dir_all(&stage_path);
+                return Err(e);
+            }
+            Some(bak)
+        } else {
+            None
+        };
+
+        if let Err(e) = fs::rename(&stage_path, dst_dir) {
+            let _ = fs::remove_dir_all(&stage_path);
+            if let Some(bak) = backup_path {
+                let _ = fs::rename(&bak, dst_dir);
+            }
             return Err(e);
         }
-        if dst_dir.exists() {
-            fs::remove_dir_all(dst_dir)?;
+        if let Some(bak) = backup_path {
+            let _ = fs::remove_dir_all(&bak);
         }
-        fs::rename(&stage_dir, dst_dir)?;
         Ok(())
     } else {
         let files = list_lfs_tree_files(layout, root_hash, clean_sub)?;
+        if files.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("subpath '{clean_sub}' matched no entries inside atomic LFS directory"),
+            ));
+        }
         for f in files {
             let target = dst_dir.join(&f.rel_path);
             materialize_lfs_file(layout, &f.hash, &target)?;
@@ -395,14 +486,25 @@ pub fn materialize_lfs_directory_subpath(
     }
 }
 
-fn extract_node_rec(layout: &RepoLayout, node_hash: &LfsHash, dst_dir: &Path) -> io::Result<()> {
+fn extract_node_rec(
+    layout: &RepoLayout,
+    node_hash: &LfsHash,
+    dst_dir: &Path,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LFS tree extraction exceeds maximum depth {MAX_TREE_DEPTH}"),
+        ));
+    }
     let node = read_lfs_tree_node(layout, node_hash)?;
     for entry in node.entries.values() {
         let target = dst_dir.join(&entry.name);
         match entry.kind {
             LfsTreeEntryKind::Dir => {
                 fs::create_dir_all(&target)?;
-                extract_node_rec(layout, &entry.hash, &target)?;
+                extract_node_rec(layout, &entry.hash, &target, depth + 1)?;
             }
             LfsTreeEntryKind::File => {
                 materialize_lfs_file(layout, &entry.hash, &target)?;

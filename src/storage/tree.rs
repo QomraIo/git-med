@@ -4,13 +4,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+use tempfile::NamedTempFile;
 
 use crate::storage::hash::{LfsHash, ObjectHash};
 use crate::storage::lfs::read_lfs_pointer;
 use crate::storage::object::{read_object, write_object};
-use crate::storage::{ObjectType, RepoLayout};
+use crate::storage::{
+    MAX_TREE_DEPTH, MAX_TREE_ENTRY_NAME_BYTES, ObjectType, RepoLayout, validate_tree_entry_name,
+};
 
 const INDEX_MAGIC: &[u8; 8] = b"GMEDTR02";
+const MAX_TREE_CHILDREN: usize = 1_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -91,7 +95,7 @@ impl FileStatCache {
 
 /// Thread-safe (`Send + Sync`) generalized SMART v0.1.0-rc tree node.
 /// Supports BOTH subdirectories and data files (`Blob`, `LfsFile`, `LfsTree`) plus `Meta`
-/// sidecars at ANY level (L0–L6), fixing the old fixed-depth `Rc<RefCell<Node>>` design.
+/// sidecars at ANY level (L0–L6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeNode {
     pub name: String,
@@ -188,11 +192,17 @@ impl TreeNode {
         if segs.is_empty() {
             return Err("cannot insert empty path".to_string());
         }
-        self.insert_segments(&segs, 0, leaf);
+        if segs.len() > MAX_TREE_DEPTH {
+            return Err(format!("tree path exceeds maximum depth {MAX_TREE_DEPTH}"));
+        }
+        for &seg in &segs {
+            validate_tree_entry_name(seg)?;
+        }
+        self.insert_segments(&segs, leaf);
         Ok(())
     }
 
-    fn insert_segments(&mut self, segs: &[&str], depth: usize, mut leaf: TreeNode) {
+    fn insert_segments(&mut self, segs: &[&str], mut leaf: TreeNode) {
         self.object_hash = None; // invalidate cached tree hash along modified path
         if segs.len() == 1 {
             let fname = segs[0].to_string();
@@ -209,7 +219,7 @@ impl TreeNode {
             .entries
             .entry(dir_name.clone())
             .or_insert_with(|| TreeNode::new_dir(dir_name));
-        child.insert_segments(&segs[1..], depth + 1, leaf);
+        child.insert_segments(&segs[1..], leaf);
     }
 
     /// Remove a leaf by relative path, pruning now-empty intermediate directories.
@@ -227,8 +237,8 @@ impl TreeNode {
 
     fn remove_segments(&mut self, segs: &[&str]) -> bool {
         if segs.len() == 1 {
-            let removed = self.meta.remove(segs[0]).is_some()
-                || self.entries.remove(segs[0]).is_some();
+            let removed =
+                self.meta.remove(segs[0]).is_some() || self.entries.remove(segs[0]).is_some();
             if removed {
                 self.object_hash = None;
             }
@@ -241,10 +251,10 @@ impl TreeNode {
         };
         if removed {
             self.object_hash = None;
-            if let Some(child) = self.entries.get(segs[0]) {
-                if child.is_empty_dir() {
-                    self.entries.remove(segs[0]);
-                }
+            if let Some(child) = self.entries.get(segs[0])
+                && child.is_empty_dir()
+            {
+                self.entries.remove(segs[0]);
             }
         }
         removed
@@ -365,7 +375,10 @@ impl TreeNode {
         let mut body = Vec::new();
         for (name, m) in &self.meta {
             let h = m.object_hash.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("meta '{}' missing hash", name))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("meta '{}' missing hash", name),
+                )
             })?;
             body.extend_from_slice(name.as_bytes());
             body.push(0);
@@ -409,7 +422,10 @@ impl TreeNode {
         let mut body = Vec::new();
         for (name, m) in &self.meta {
             let h = m.object_hash.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("meta '{}' missing hash", name))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("meta '{}' missing hash", name),
+                )
             })?;
             body.extend_from_slice(name.as_bytes());
             body.push(0);
@@ -422,7 +438,10 @@ impl TreeNode {
                 child.compute_tree_hash()?
             } else {
                 child.object_hash.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("entry '{}' missing hash", name))
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("entry '{}' missing hash", name),
+                    )
                 })?
             };
             body.push(child.kind.tag_char() as u8);
@@ -437,16 +456,24 @@ impl TreeNode {
         Ok(hash)
     }
 
-    /// Load a `TreeNode` recursively from a SHA-256 `ObjectType::Tree` hash.
+    /// Load a `TreeNode` recursively from a SHA-256 `ObjectType::Tree` hash, validating every
+    /// entry name against path traversal and capping recursion depth.
     pub fn load_tree(layout: &RepoLayout, tree_hash: &ObjectHash) -> io::Result<Self> {
-        Self::load_tree_named(layout, "", tree_hash)
+        Self::load_tree_named(layout, "", tree_hash, 0)
     }
 
     fn load_tree_named(
         layout: &RepoLayout,
         name: &str,
         tree_hash: &ObjectHash,
+        depth: usize,
     ) -> io::Result<Self> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tree object {tree_hash} exceeds maximum depth {MAX_TREE_DEPTH}"),
+            ));
+        }
         let (obj_type, body) = read_object(layout, tree_hash)?;
         if obj_type != ObjectType::Tree {
             return Err(io::Error::new(
@@ -482,6 +509,8 @@ impl TreeNode {
             })?;
             let mname = std::str::from_utf8(&line[..nul])
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 meta name"))?;
+            validate_tree_entry_name(mname)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let hstr = std::str::from_utf8(&line[nul + 1..])
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 meta hash"))?;
             let mh = ObjectHash::from_hex(hstr)
@@ -496,7 +525,10 @@ impl TreeNode {
         let entries_section = rest.strip_prefix(b"mixed\n").ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unsupported tree format in {} (expected SMART v2 'mixed' tree)", tree_hash),
+                format!(
+                    "unsupported tree format in {} (expected SMART v2 'mixed' tree)",
+                    tree_hash
+                ),
             )
         })?;
 
@@ -519,13 +551,15 @@ impl TreeNode {
             })?;
             let ename = std::str::from_utf8(&tail[..nul])
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 entry name"))?;
+            validate_tree_entry_name(ename)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let hstr = std::str::from_utf8(&tail[nul + 1..])
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 entry hash"))?;
             let eh = ObjectHash::from_hex(hstr)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             let child = match kind {
-                EntryKind::Dir => Self::load_tree_named(layout, ename, &eh)?,
+                EntryKind::Dir => Self::load_tree_named(layout, ename, &eh, depth + 1)?,
                 EntryKind::LfsFile | EntryKind::LfsTree => {
                     let (lfs_hash, byte_size) = match read_lfs_pointer(layout, &eh) {
                         Ok(ptr) => (Some(ptr.hash), Some(ptr.size)),
@@ -554,31 +588,24 @@ impl TreeNode {
         }
     }
 
-    /// Persist `TreeNode` to `.git-med/index` in `GMEDTR02` format atomically via temp file + rename.
+    /// Persist `TreeNode` to `.git-med/index` in `GMEDTR02` format atomically via cross-platform
+    /// `NamedTempFile::persist` + `sync_all`.
     pub fn save_index(&self, index_path: &Path) -> io::Result<()> {
-        let parent = index_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = index_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!(
-            ".index.tmp.{}.{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        let res = (|| -> io::Result<()> {
-            let f = File::create(&tmp)?;
-            let mut w = BufWriter::new(f);
+        let tmp = NamedTempFile::new_in(parent)?;
+        {
+            let mut w = BufWriter::new(tmp.as_file());
             w.write_all(INDEX_MAGIC)?;
             self.write_bin(&mut w)?;
             w.flush()?;
-            w.into_inner()
-                .map_err(|e| e.into_error())?
-                .sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
         }
-        fs::rename(&tmp, index_path)
+        tmp.as_file().sync_all()?;
+        tmp.persist(index_path).map_err(|e| e.error)?;
+        Ok(())
     }
 
     /// Load `TreeNode` from `.git-med/index` (`GMEDTR02`). Returns empty root if file is empty or absent.
@@ -599,12 +626,14 @@ impl TreeNode {
                 "unsupported index format (expected GMEDTR02)",
             ));
         }
-        Self::read_bin(&mut r)
+        Self::read_bin(&mut r, 0)
     }
 
     fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> {
         let nb = self.name.as_bytes();
-        w.write_all(&(nb.len() as u32).to_le_bytes())?;
+        let nlen = u32::try_from(nb.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "tree entry name too long"))?;
+        w.write_all(&nlen.to_le_bytes())?;
         w.write_all(nb)?;
         w.write_all(&[self.kind as u8])?;
         write_opt_bytes32(w, self.object_hash.map(|h| *h.as_bytes()))?;
@@ -621,25 +650,49 @@ impl TreeNode {
         w.write_all(&self.stat.mtime_secs.to_le_bytes())?;
         w.write_all(&self.stat.mtime_nanos.to_le_bytes())?;
 
-        w.write_all(&(self.meta.len() as u32).to_le_bytes())?;
+        let mcount = u32::try_from(self.meta.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "meta entry count overflow")
+        })?;
+        w.write_all(&mcount.to_le_bytes())?;
         for m in self.meta.values() {
             m.write_bin(w)?;
         }
-        w.write_all(&(self.entries.len() as u32).to_le_bytes())?;
+        let ecount = u32::try_from(self.entries.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tree entry count overflow")
+        })?;
+        w.write_all(&ecount.to_le_bytes())?;
         for e in self.entries.values() {
             e.write_bin(w)?;
         }
         Ok(())
     }
 
-    fn read_bin<R: Read>(r: &mut R) -> io::Result<Self> {
+    fn read_bin<R: Read>(r: &mut R, depth: usize) -> io::Result<Self> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("index tree exceeds maximum depth {MAX_TREE_DEPTH}"),
+            ));
+        }
         let mut u32b = [0u8; 4];
         r.read_exact(&mut u32b)?;
         let nlen = u32::from_le_bytes(u32b) as usize;
+        if nlen > MAX_TREE_ENTRY_NAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "index tree entry name length {nlen} exceeds maximum {MAX_TREE_ENTRY_NAME_BYTES}"
+                ),
+            ));
+        }
         let mut nb = vec![0u8; nlen];
         r.read_exact(&mut nb)?;
         let name = String::from_utf8(nb)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 name"))?;
+        if depth > 0 {
+            validate_tree_entry_name(&name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
 
         let mut b1 = [0u8; 1];
         r.read_exact(&mut b1)?;
@@ -670,17 +723,29 @@ impl TreeNode {
 
         r.read_exact(&mut u32b)?;
         let mcount = u32::from_le_bytes(u32b) as usize;
+        if mcount > MAX_TREE_CHILDREN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("index meta count {mcount} exceeds maximum {MAX_TREE_CHILDREN}"),
+            ));
+        }
         let mut meta = BTreeMap::new();
         for _ in 0..mcount {
-            let child = Self::read_bin(r)?;
+            let child = Self::read_bin(r, depth + 1)?;
             meta.insert(child.name.clone(), child);
         }
 
         r.read_exact(&mut u32b)?;
         let ecount = u32::from_le_bytes(u32b) as usize;
+        if ecount > MAX_TREE_CHILDREN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("index entry count {ecount} exceeds maximum {MAX_TREE_CHILDREN}"),
+            ));
+        }
         let mut entries = BTreeMap::new();
         for _ in 0..ecount {
-            let child = Self::read_bin(r)?;
+            let child = Self::read_bin(r, depth + 1)?;
             entries.insert(child.name.clone(), child);
         }
 
@@ -727,7 +792,6 @@ fn read_opt_bytes32<R: Read>(r: &mut R) -> io::Result<Option<[u8; 32]>> {
 pub struct IndexLock {
     lock_path: PathBuf,
     index_path: PathBuf,
-    committed: bool,
 }
 
 impl IndexLock {
@@ -744,7 +808,10 @@ impl IndexLock {
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     io::Error::new(
                         io::ErrorKind::WouldBlock,
-                        format!("index is locked by another process ({})", lock_path.display()),
+                        format!(
+                            "index is locked by another process ({})",
+                            lock_path.display()
+                        ),
                     )
                 } else {
                     e
@@ -753,30 +820,49 @@ impl IndexLock {
         Ok(Self {
             lock_path,
             index_path: layout.index_path(),
-            committed: false,
         })
     }
 
-    /// Persist `tree` into the lock file and atomically replace `.git-med/index`.
-    pub fn commit(mut self, tree: &TreeNode) -> io::Result<()> {
-        let f = File::create(&self.lock_path)?;
-        let mut w = BufWriter::new(f);
-        w.write_all(INDEX_MAGIC)?;
-        tree.write_bin(&mut w)?;
-        w.flush()?;
-        w.into_inner()
-            .map_err(|e| e.into_error())?
-            .sync_all()?;
-        fs::rename(&self.lock_path, &self.index_path)?;
-        self.committed = true;
-        Ok(())
+    /// Atomically persist `tree` to `.git-med/index` via cross-platform `NamedTempFile::persist`
+    /// while holding the exclusive lock, then release `.git-med/index.lock` on drop.
+    pub fn commit(self, tree: &TreeNode) -> io::Result<()> {
+        tree.save_index(&self.index_path)
     }
 }
 
 impl Drop for IndexLock {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.lock_path);
-        }
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn load_tree_rejects_traversal_entry_names() {
+        let dir = TempDir::new().unwrap();
+        let layout = RepoLayout::worktree(dir.path());
+        layout.scaffold("SMART", "main").unwrap();
+
+        let blob_h = write_object(&layout, ObjectType::Blob, b"evil").unwrap();
+        let body = format!("\0\0\nmixed\nB ../../etc/passwd\0{}\n", blob_h.to_hex());
+        let tree_h = write_object(&layout, ObjectType::Tree, body.as_bytes()).unwrap();
+
+        let err = TreeNode::load_tree(&layout, &tree_h).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unsafe tree entry name"));
+    }
+
+    #[test]
+    fn read_bin_rejects_oversized_name_length() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&((MAX_TREE_ENTRY_NAME_BYTES as u32) + 1).to_le_bytes());
+        let mut cursor = io::Cursor::new(buf);
+        let err = TreeNode::read_bin(&mut cursor, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum"));
     }
 }

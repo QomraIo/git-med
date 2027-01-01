@@ -6,7 +6,9 @@ use crate::storage::hash::ObjectHash;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LfsUploadObjectReq {
     pub hash: String,
+    #[serde(default)]
     pub remote_path: String,
+    #[serde(default)]
     pub size: u64,
 }
 
@@ -24,7 +26,7 @@ pub struct LfsDownloadUrlsReq {
 pub struct LfsUrlsResp {
     #[serde(default)]
     pub urls: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub purged: Vec<String>,
 }
 
@@ -40,12 +42,20 @@ pub struct LfsPurgeResp {
     pub purged: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LfsErrorResp {
+    pub error: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purged: Vec<String>,
+}
+
 /// Custom Python converter bundle uploaded to and downloaded from `git-med-forge`.
 /// Stored & served ONLY on Forge (never executed server-side).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomConverterBundle {
     pub standard_name: String,
-    /// Relative path inside `.git-med/custom_convert/{standard_name}/` -> UTF-8/base64 content
+    /// Relative path inside `.git-med/custom_convert/{standard_name}/` -> UTF-8 content
     pub files: BTreeMap<String, String>,
 }
 
@@ -120,19 +130,19 @@ impl ServerCapabilities {
 
     /// Strict dual-hash guard (`object-format=sha256` & `lfs-format=blake3`).
     pub fn verify_dual_hash_compat(&self) -> Result<(), RemoteError> {
-        if let Some(ref ofmt) = self.object_format {
-            if ofmt != "sha256" {
-                return Err(RemoteError::Protocol(format!(
-                    "incompatible server object-format='{ofmt}' (git-med requires 'sha256')"
-                )));
-            }
+        if let Some(ref ofmt) = self.object_format
+            && ofmt != "sha256"
+        {
+            return Err(RemoteError::Protocol(format!(
+                "incompatible server object-format='{ofmt}' (git-med requires 'sha256')"
+            )));
         }
-        if let Some(ref lfmt) = self.lfs_format {
-            if lfmt != "blake3" {
-                return Err(RemoteError::Protocol(format!(
-                    "incompatible server lfs-format='{lfmt}' (git-med requires 'blake3')"
-                )));
-            }
+        if let Some(ref lfmt) = self.lfs_format
+            && lfmt != "blake3"
+        {
+            return Err(RemoteError::Protocol(format!(
+                "incompatible server lfs-format='{lfmt}' (git-med requires 'blake3')"
+            )));
         }
         Ok(())
     }
@@ -204,8 +214,13 @@ pub enum RemoteError {
     Io(std::io::Error),
     PktLine(String),
     Protocol(String),
-    HttpStatus { status: u16, message: String },
-    Purged { hashes: Vec<String> },
+    HttpStatus {
+        status: u16,
+        message: String,
+    },
+    Purged {
+        hashes: Vec<String>,
+    },
     InvalidHash(String),
 }
 
@@ -218,7 +233,11 @@ impl std::fmt::Display for RemoteError {
             Self::PktLine(msg) => write!(f, "pkt-line error: {msg}"),
             Self::Protocol(msg) => write!(f, "git protocol error: {msg}"),
             Self::HttpStatus { status, message } => write!(f, "HTTP {status}: {message}"),
-            Self::Purged { hashes } => write!(f, "LFS object(s) permanently purged (410 Gone): {}", hashes.join(", ")),
+            Self::Purged { hashes } => write!(
+                f,
+                "LFS object(s) permanently purged (410 Gone): {}",
+                hashes.join(", ")
+            ),
             Self::InvalidHash(msg) => write!(f, "invalid hash: {msg}"),
         }
     }

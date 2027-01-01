@@ -23,20 +23,29 @@ pub fn validate_ome_zarr_dir(dir_path: &Path) -> io::Result<()> {
     if has_v2 {
         let bytes = std::fs::read(dir_path.join(".zgroup"))?;
         serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("invalid .zgroup JSON: {e}"))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid .zgroup JSON: {e}"),
+            )
         })?;
         let zattrs = dir_path.join(".zattrs");
         if zattrs.is_file() {
             let abytes = std::fs::read(&zattrs)?;
             serde_json::from_slice::<serde_json::Value>(&abytes).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("invalid .zattrs JSON: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid .zattrs JSON: {e}"),
+                )
             })?;
         }
     }
     if has_v3 {
         let bytes = std::fs::read(dir_path.join("zarr.json"))?;
         serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("invalid zarr.json: {e}"))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid zarr.json: {e}"),
+            )
         })?;
     }
     Ok(())

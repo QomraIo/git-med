@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
+/// Maximum recursive nesting depth permitted in a PL0 expression (stack-overflow DoS guard).
+pub const MAX_PL0_DEPTH: usize = 128;
+
 /// Hand-written LL(1) recursive-descent PL0 boolean algebra AST (zero `eval()`).
 ///
 /// Normative SMART v0.1.0-rc Grammar:
@@ -55,6 +58,21 @@ struct Token {
     kind: TokenKind,
 }
 
+/// Returns `true` if `key` is a valid PL0 composite identifier:
+/// starts with `[A-Za-z_]`, remaining chars `[A-Za-z0-9_-]`, and not a PL0 keyword.
+pub fn is_valid_composite_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || matches!(key, "not" | "and" | "xor" | "or") {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn tokenize(input: &str) -> Result<Vec<Token>, Pl0Error> {
     let mut tokens = Vec::new();
     let bytes = input.as_bytes();
@@ -82,7 +100,15 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Pl0Error> {
             i += 1;
             continue;
         }
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+        // Reject leading '-' (negative integers like `-1` are forbidden in PL0)
+        if b == b'-' {
+            return Err(Pl0Error {
+                position: i,
+                message: "unexpected '-' (negative class IDs and leading hyphens are not permitted in PL0)"
+                    .to_string(),
+            });
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
             let start = i;
             while i < bytes.len()
                 && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
@@ -102,14 +128,23 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Pl0Error> {
                     })?;
                     TokenKind::Int(val)
                 }
+                _ if word.as_bytes()[0].is_ascii_digit() => {
+                    return Err(Pl0Error {
+                        position: start,
+                        message: format!(
+                            "invalid token '{word}': identifiers cannot start with a digit"
+                        ),
+                    });
+                }
                 _ => TokenKind::Ident(word.to_string()),
             };
             tokens.push(Token { pos: start, kind });
             continue;
         }
+        let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
         return Err(Pl0Error {
             position: i,
-            message: format!("unexpected character '{}'", input[i..].chars().next().unwrap()),
+            message: format!("unexpected character '{ch}'"),
         });
     }
     Ok(tokens)
@@ -119,6 +154,7 @@ struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
     input_len: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -134,6 +170,21 @@ impl Parser {
         } else {
             None
         }
+    }
+
+    fn enter_depth(&mut self, pos: usize) -> Result<(), Pl0Error> {
+        self.depth += 1;
+        if self.depth > MAX_PL0_DEPTH {
+            return Err(Pl0Error {
+                position: pos,
+                message: format!("PL0 expression exceeds maximum nesting depth ({MAX_PL0_DEPTH})"),
+            });
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn parse_or(&mut self) -> Result<Pl0Expr, Pl0Error> {
@@ -167,10 +218,15 @@ impl Parser {
     }
 
     fn parse_not(&mut self) -> Result<Pl0Expr, Pl0Error> {
-        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Not)) {
+        if let Some(tok) = self.peek()
+            && matches!(tok.kind, TokenKind::Not)
+        {
+            let pos = tok.pos;
             self.next();
-            let inner = self.parse_not()?;
-            return Ok(Pl0Expr::Not(Box::new(inner)));
+            self.enter_depth(pos)?;
+            let inner = self.parse_not();
+            self.leave_depth();
+            return Ok(Pl0Expr::Not(Box::new(inner?)));
         }
         self.parse_atom()
     }
@@ -185,7 +241,10 @@ impl Parser {
             TokenKind::Int(id) => Ok(Pl0Expr::ClassId(id)),
             TokenKind::Ident(name) => Ok(Pl0Expr::CompositeRef(name)),
             TokenKind::LParen => {
-                let expr = self.parse_or()?;
+                self.enter_depth(tok.pos)?;
+                let expr = self.parse_or();
+                self.leave_depth();
+                let expr = expr?;
                 match self.next() {
                     Some(Token {
                         kind: TokenKind::RParen,
@@ -209,7 +268,7 @@ impl Parser {
     }
 }
 
-/// Parse a PL0 composite expression string with LL(1) recursive descent.
+/// Parse a PL0 composite expression string with LL(1) recursive descent (depth-capped at 128).
 pub fn parse_pl0(input: &str) -> Result<Pl0Expr, Pl0Error> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
@@ -222,6 +281,7 @@ pub fn parse_pl0(input: &str) -> Result<Pl0Expr, Pl0Error> {
         tokens,
         cursor: 0,
         input_len: input.len(),
+        depth: 0,
     };
     let expr = parser.parse_or()?;
     if let Some(extra) = parser.peek() {
@@ -271,13 +331,9 @@ pub fn validate_and_sort_composites(
 ) -> Result<(HashMap<String, Pl0Expr>, Vec<String>), String> {
     let mut parsed = HashMap::with_capacity(composites.len());
     for (key, expr_str) in composites {
-        if key.is_empty()
-            || key.chars().any(char::is_whitespace)
-            || key.chars().all(|c| c.is_ascii_digit())
-            || matches!(key.as_str(), "not" | "and" | "xor" | "or")
-        {
+        if !is_valid_composite_key(key) {
             return Err(format!(
-                "invalid composite key '{key}': must be non-empty, contain no whitespace, not be numeric, and not be a PL0 keyword"
+                "invalid composite key '{key}': must match [A-Za-z_][A-Za-z0-9_-]* and not be a PL0 keyword"
             ));
         }
         let ast = parse_pl0(expr_str)
@@ -328,10 +384,12 @@ pub fn validate_and_sort_composites(
         stack.push(node.to_string());
 
         let mut deps = Vec::new();
-        parsed[node].referenced_composites(&mut deps);
+        if let Some(expr) = parsed.get(node) {
+            expr.referenced_composites(&mut deps);
+        }
         for dep in deps {
-            match color[&dep] {
-                Color::Gray => {
+            match color.get(&dep).copied() {
+                Some(Color::Gray) => {
                     let pos = stack.iter().position(|s| s == &dep).unwrap_or(0);
                     let mut cycle: Vec<String> = stack[pos..].to_vec();
                     cycle.push(dep);
@@ -340,8 +398,8 @@ pub fn validate_and_sort_composites(
                         cycle.join(" -> ")
                     ));
                 }
-                Color::White => dfs(&dep, parsed, color, stack, topo)?,
-                Color::Black => {}
+                Some(Color::White) => dfs(&dep, parsed, color, stack, topo)?,
+                Some(Color::Black) | None => {}
             }
         }
 
@@ -352,7 +410,7 @@ pub fn validate_and_sort_composites(
     }
 
     for key in composites.keys() {
-        if color[key] == Color::White {
+        if color.get(key).copied() == Some(Color::White) {
             dfs(key, &parsed, &mut color, &mut stack, &mut topo)?;
         }
     }
@@ -396,7 +454,7 @@ where
             let mut a = eval_pl0_mask(lhs, eval_class, resolved_composites)?;
             let b = eval_pl0_mask(rhs, eval_class, resolved_composites)?;
             for (x, y) in a.iter_mut().zip(b.iter()) {
-                *x = *x ^ *y;
+                *x ^= *y;
             }
             Ok(a)
         }
@@ -408,5 +466,32 @@ where
             }
             Ok(a)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_deeply_nested_expressions_without_stack_overflow() {
+        let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        let err = parse_pl0(&deep_parens).unwrap_err();
+        assert!(err.message.contains("nesting depth"));
+
+        let deep_nots = format!("{}1", "not ".repeat(200));
+        let err2 = parse_pl0(&deep_nots).unwrap_err();
+        assert!(err2.message.contains("nesting depth"));
+    }
+
+    #[test]
+    fn rejects_negative_integers_and_bad_composite_keys() {
+        assert!(parse_pl0("-1").is_err());
+        assert!(parse_pl0("1 or -2").is_err());
+        assert!(!is_valid_composite_key("bad.key"));
+        assert!(!is_valid_composite_key("-leading"));
+        assert!(!is_valid_composite_key("123abc"));
+        assert!(!is_valid_composite_key("and"));
+        assert!(is_valid_composite_key("tumor_core-v1"));
     }
 }

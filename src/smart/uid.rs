@@ -77,16 +77,13 @@ pub fn resolve_sop_instance_uid(
     slice_idx: usize,
     deid_salt: Option<&[u8]>,
 ) -> String {
-    if deid_salt.is_none() {
-        if let Some(prov) = provenance {
-            if prov.original_content_blake3.as_ref() == Some(current_blake3) {
-                if let Some(orig) = prov.original_sop_instance_uids.get(slice_idx) {
-                    if !orig.trim().is_empty() {
-                        return orig.trim().to_string();
-                    }
-                }
-            }
-        }
+    if deid_salt.is_none()
+        && let Some(prov) = provenance
+        && prov.original_content_blake3.as_ref() == Some(current_blake3)
+        && let Some(orig) = prov.original_sop_instance_uids.get(slice_idx)
+        && !orig.trim().is_empty()
+    {
+        return orig.trim().to_string();
     }
     derive_dicom_uid(
         effective_commit,

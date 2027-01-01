@@ -1,23 +1,23 @@
 mod common;
 
+use common::{TestTempDir, populate_smart_workspace};
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
-use common::{populate_smart_workspace, TestTempDir};
 
+use common::init_repo_in;
 use git_med::core::add::add_in;
 use git_med::core::clone::clone_repo_in;
 use git_med::core::commit::commit_in;
 use git_med::core::download::download_paths_in;
-use common::init_repo_in;
 use git_med::core::view::switch_view_in;
 use git_med::remote::GitHttpClient;
+use git_med::storage::RepoLayout;
 use git_med::storage::commit::collect_objects_for_wants;
 use git_med::storage::hash::{LfsHash, ObjectHash};
 use git_med::storage::lfs::lfs_raw_path;
 use git_med::storage::packfile::{create_packfile_bytes, unpack_packfile_into};
 use git_med::storage::tree::TreeNode;
-use git_med::storage::RepoLayout;
 
 /// Minimal real HTTP/1.1 mock Forge server running over a local loopback TCP socket
 /// to exercise `git-med` clone (`default` & `--without-lfs`), `download`, `*.ome.zarr/`,
@@ -84,10 +84,10 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MiniForgeState, host:
 
     let mut content_len = 0usize;
     for l in lines {
-        if let Some((k, v)) = l.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            }
+        if let Some((k, v)) = l.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
         }
     }
     while buf.len() < header_end + content_len {
@@ -128,7 +128,12 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MiniForgeState, host:
                 )));
             }
             out.extend_from_slice(b"0000");
-            send(stream, "200 OK", "application/x-git-receive-pack-advertisement", &out);
+            send(
+                stream,
+                "200 OK",
+                "application/x-git-receive-pack-advertisement",
+                &out,
+            );
         } else {
             out.extend_from_slice(&pkt_line("# service=git-upload-pack\n"));
             out.extend_from_slice(b"0000");
@@ -137,7 +142,12 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MiniForgeState, host:
             )));
             out.extend_from_slice(&pkt_line(&format!("{head_hex} refs/heads/main\n")));
             out.extend_from_slice(b"0000");
-            send(stream, "200 OK", "application/x-git-upload-pack-advertisement", &out);
+            send(
+                stream,
+                "200 OK",
+                "application/x-git-upload-pack-advertisement",
+                &out,
+            );
         }
     } else if method == "POST" && path.ends_with("/git-upload-pack") {
         let head_hex = fs::read_to_string(st.layout.refs_heads_dir().join("main"))
@@ -151,7 +161,12 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MiniForgeState, host:
         let mut out = Vec::new();
         out.extend_from_slice(b"0008NAK\n");
         out.extend_from_slice(&pack);
-        send(stream, "200 OK", "application/x-git-upload-pack-result", &out);
+        send(
+            stream,
+            "200 OK",
+            "application/x-git-upload-pack-result",
+            &out,
+        );
     } else if method == "POST" && path.ends_with("/git-receive-pack") {
         if let Some(pos) = body.windows(4).position(|w| w == b"PACK") {
             let _ = unpack_packfile_into(&body[pos..], &st.layout);
@@ -160,7 +175,12 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MiniForgeState, host:
         out.extend_from_slice(&pkt_line("unpack ok\n"));
         out.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
         out.extend_from_slice(b"0000");
-        send(stream, "200 OK", "application/x-git-receive-pack-result", &out);
+        send(
+            stream,
+            "200 OK",
+            "application/x-git-receive-pack-result",
+            &out,
+        );
     } else if method == "POST" && path.ends_with("/lfs/download-urls") {
         let req: serde_json::Value = serde_json::from_slice(body).unwrap();
         let purged_lock = st.purged_lfs.lock().unwrap();
@@ -171,14 +191,21 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MiniForgeState, host:
             if purged_lock.contains(&hs) {
                 purged.push(hs);
             } else {
-                urls.insert(hs.clone(), serde_json::json!(format!("http://{host}/org/demo/lfs/objects/{hs}")));
+                urls.insert(
+                    hs.clone(),
+                    serde_json::json!(format!("http://{host}/org/demo/lfs/objects/{hs}")),
+                );
             }
         }
         if urls.is_empty() && !purged.is_empty() {
-            let payload = serde_json::to_vec(&serde_json::json!({ "error": "purged", "urls": {}, "purged": purged })).unwrap();
+            let payload = serde_json::to_vec(
+                &serde_json::json!({ "error": "purged", "urls": {}, "purged": purged }),
+            )
+            .unwrap();
             send(stream, "410 Gone", "application/json", &payload);
         } else {
-            let payload = serde_json::to_vec(&serde_json::json!({ "urls": urls, "purged": purged })).unwrap();
+            let payload =
+                serde_json::to_vec(&serde_json::json!({ "urls": urls, "purged": purged })).unwrap();
             send(stream, "200 OK", "application/json", &payload);
         }
     } else if method == "GET" && path.contains("/lfs/objects/") {
@@ -200,7 +227,12 @@ fn handle_http_conn(stream: &mut std::net::TcpStream, st: &MiniForgeState, host:
     } else if method == "GET" && path.contains("/custom_convert/") {
         let name = path.rsplit('/').next().unwrap();
         if let Some(val) = st.custom_converts.lock().unwrap().get(name) {
-            send(stream, "200 OK", "application/json", &serde_json::to_vec(val).unwrap());
+            send(
+                stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_vec(val).unwrap(),
+            );
         } else {
             send(stream, "404 Not Found", "application/json", b"{}");
         }
@@ -230,10 +262,22 @@ fn clone_default_vs_without_lfs_selective_download_and_mixed_410_purged() {
     // 3. `--without-lfs` clone MUST keep LFS entries sparse/absent on disk (zero fake ASCII stubs!)
     let sparse_dir = TestTempDir::new("sparse_clone");
     clone_repo_in(&remote_url, &sparse_dir.path, true, None).unwrap();
-    assert!(sparse_dir.join("smart.json").is_file(), "metadata must be materialized");
-    assert!(!sparse_dir.join(&scan_rel).exists(), "un-downloaded scan MUST NOT exist as fake stub");
-    assert!(!sparse_dir.join(&seg_rel).exists(), "un-downloaded seg MUST NOT exist as fake stub");
-    assert!(!sparse_dir.join(&zarr_rel).exists(), "un-downloaded OME-Zarr MUST NOT exist");
+    assert!(
+        sparse_dir.join("smart.json").is_file(),
+        "metadata must be materialized"
+    );
+    assert!(
+        !sparse_dir.join(&scan_rel).exists(),
+        "un-downloaded scan MUST NOT exist as fake stub"
+    );
+    assert!(
+        !sparse_dir.join(&seg_rel).exists(),
+        "un-downloaded seg MUST NOT exist as fake stub"
+    );
+    assert!(
+        !sparse_dir.join(&zarr_rel).exists(),
+        "un-downloaded OME-Zarr MUST NOT exist"
+    );
 
     let sparse_layout = RepoLayout::worktree(&sparse_dir.path);
     let idx = TreeNode::load_index(&sparse_layout.index_path()).unwrap();
@@ -252,7 +296,10 @@ fn clone_default_vs_without_lfs_selective_download_and_mixed_410_purged() {
     assert!(rep1.purged_paths.is_empty());
     assert!(sparse_dir.join(&scan_rel).is_file());
     assert!(sparse_dir.join(&zarr_rel).join("0/0.0").is_file());
-    assert!(!sparse_dir.join(&seg_rel).exists(), "unrequested seg must remain sparse");
+    assert!(
+        !sparse_dir.join(&seg_rel).exists(),
+        "unrequested seg must remain sparse"
+    );
 
     // 5. Switch sparse repo to BIDS view cleanly without failing on missing un-downloaded seg!
     switch_view_in(&sparse_dir.path, "BIDS").unwrap();
@@ -274,16 +321,31 @@ fn clone_default_vs_without_lfs_selective_download_and_mixed_410_purged() {
     .unwrap();
     assert_eq!(rep_mixed.purged_paths.len(), 1);
     assert_eq!(rep_mixed.purged_paths[0].0, seg_rel);
-    assert!(sparse_dir.join(&scan_rel).is_file(), "healthy file remains intact");
-    assert!(!sparse_dir.join(&seg_rel).exists(), "purged file must not be written");
+    assert!(
+        sparse_dir.join(&scan_rel).is_file(),
+        "healthy file remains intact"
+    );
+    assert!(
+        !sparse_dir.join(&seg_rel).exists(),
+        "purged file must not be written"
+    );
 
     // 7. Verify custom Python converter upload + download round-trip via `GitHttpClient`
     let origin_layout = RepoLayout::worktree(&origin_dir.path);
-    common::write_acme_custom_python_standard(&origin_layout.custom_convert_dir().join("acme_cohort"));
+    common::write_acme_custom_python_standard(
+        &origin_layout.custom_convert_dir().join("acme_cohort"),
+    );
     let http = GitHttpClient::new(None);
-    git_med::core::block_on(http.upload_repo_custom_converters(&remote_url, &origin_layout)).unwrap();
+    git_med::core::block_on(http.upload_repo_custom_converters(&remote_url, &origin_layout))
+        .unwrap();
     let downloaded_stds =
-        git_med::core::block_on(http.download_custom_converters(&remote_url, &sparse_layout)).unwrap();
+        git_med::core::block_on(http.download_custom_converters(&remote_url, &sparse_layout))
+            .unwrap();
     assert!(downloaded_stds.contains(&"acme_cohort".to_string()));
-    assert!(sparse_layout.custom_convert_dir().join("acme_cohort/converter.py").is_file());
+    assert!(
+        sparse_layout
+            .custom_convert_dir()
+            .join("acme_cohort/converter.py")
+            .is_file()
+    );
 }

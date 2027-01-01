@@ -1,15 +1,15 @@
 mod common;
 
+use common::{TestTempDir, make_synthetic_nifti, oblique_ras_affine};
 use std::fs;
-use common::{make_synthetic_nifti, oblique_ras_affine, TestTempDir};
 
+use common::init_repo_in;
 use git_med::codecs::nifti::NiftiVersion;
 use git_med::core::add::add_in;
-use common::init_repo_in;
 use git_med::smart::meta::resolve_effective_meta_in_tree;
 use git_med::smart::relations::resolve_relations_in_tree;
-use git_med::storage::tree::TreeNode;
 use git_med::storage::RepoLayout;
+use git_med::storage::tree::TreeNode;
 
 #[test]
 fn hierarchical_meta_inheritance_and_data_open_privacy_isolation() {
@@ -17,11 +17,7 @@ fn hierarchical_meta_inheritance_and_data_open_privacy_isolation() {
     init_repo_in(&tmp.path, "SMART").unwrap();
 
     let sub = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    fs::write(
-        tmp.join("smart.json"),
-        r#"{"smart_version": "0.1.0-rc"}"#,
-    )
-    .unwrap();
+    fs::write(tmp.join("smart.json"), r#"{"smart_version": "0.1.0-rc"}"#).unwrap();
     fs::write(
         tmp.join("_meta.json"),
         r#"{"site": "HospitalA", "scanner": {"vendor": "Siemens", "tesla": 3.0}}"#,
@@ -35,7 +31,13 @@ fn hierarchical_meta_inheritance_and_data_open_privacy_isolation() {
 
     // Private raw data
     let raw_scan = format!("data/raw/{sub}/study-01/series-01/t1.nii.gz");
-    let vol = make_synthetic_nifti(NiftiVersion::Nifti1, [4, 4, 2], oblique_ras_affine(), 1.0, 0.0);
+    let vol = make_synthetic_nifti(
+        NiftiVersion::Nifti1,
+        [4, 4, 2],
+        oblique_ras_affine(),
+        1.0,
+        0.0,
+    );
     vol.write_nii_gz(&tmp.join(&raw_scan), Some(NiftiVersion::Nifti1))
         .unwrap();
     fs::write(
@@ -69,7 +71,10 @@ fn hierarchical_meta_inheritance_and_data_open_privacy_isolation() {
     assert_eq!(open_meta["site"], "HospitalA");
     assert_eq!(open_meta["scanner"]["tesla"], 3.0); // NOT polluted by sibling data/raw
     assert!(open_meta.get("raw_only").is_none());
-    assert!(open_meta.get("mrn_secret").is_none(), "data/open MUST NEVER inherit _restricted_meta.json!");
+    assert!(
+        open_meta.get("mrn_secret").is_none(),
+        "data/open MUST NEVER inherit _restricted_meta.json!"
+    );
 }
 
 #[test]
@@ -80,12 +85,19 @@ fn implicit_and_explicit_relations_with_exclude_override() {
     let sub = "12345678-1234-4123-8123-1234567890ab";
     fs::write(tmp.join("smart.json"), r#"{"smart_version": "0.1.0-rc"}"#).unwrap();
 
-    let vol = make_synthetic_nifti(NiftiVersion::Nifti1, [4, 4, 2], oblique_ras_affine(), 1.0, 0.0);
+    let vol = make_synthetic_nifti(
+        NiftiVersion::Nifti1,
+        [4, 4, 2],
+        oblique_ras_affine(),
+        1.0,
+        0.0,
+    );
     let raw_s1 = format!("data/raw/{sub}/study-01/series-t1/t1.nii.gz");
     let raw_s2 = format!("data/raw/{sub}/study-01/series-t2/t2.nii.gz");
     let open_s1 = format!("data/open/{sub}/study-01/series-t1/t1_open.nii.gz");
     for p in [&raw_s1, &raw_s2, &open_s1] {
-        vol.write_nii_gz(&tmp.join(p), Some(NiftiVersion::Nifti1)).unwrap();
+        vol.write_nii_gz(&tmp.join(p), Some(NiftiVersion::Nifti1))
+            .unwrap();
     }
 
     // Study-level segmentation (L4) with folder `_meta.json` targeting `data/*` but excluding `data/open`

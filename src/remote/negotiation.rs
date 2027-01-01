@@ -1,3 +1,4 @@
+use crate::core::env_config::USER_AGENT;
 use crate::remote::pkt_line;
 use crate::remote::types::RemoteError;
 use crate::storage::hash::ObjectHash;
@@ -11,7 +12,7 @@ pub fn build_v2_fetch_request(
 ) -> Result<Vec<u8>, RemoteError> {
     let mut body = Vec::new();
     body.extend_from_slice(&pkt_line::encode_str("command=fetch\n")?);
-    body.extend_from_slice(&pkt_line::encode_str("agent=git-med/0.2.0\n")?);
+    body.extend_from_slice(&pkt_line::encode_str(&format!("agent={USER_AGENT}\n"))?);
     body.extend_from_slice(pkt_line::encode_delim());
     body.extend_from_slice(&pkt_line::encode_str("side-band-64k\n")?);
     body.extend_from_slice(&pkt_line::encode_str("thin-pack\n")?);
@@ -45,7 +46,7 @@ pub fn build_v1_fetch_request(
     }
     let mut body = Vec::new();
     let first = format!(
-        "want {} side-band-64k thin-pack agent=git-med/0.2.0\n",
+        "want {} side-band-64k thin-pack agent={USER_AGENT}\n",
         wants[0].to_hex()
     );
     body.extend_from_slice(&pkt_line::encode_str(&first)?);

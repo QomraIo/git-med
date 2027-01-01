@@ -6,22 +6,24 @@ use std::path::{Path, PathBuf};
 use crate::codecs::nifti::{NiftiVersion, NiftiVolume};
 use crate::smart::meta::resolve_effective_meta_on_disk;
 use crate::smart::schema::{
-    is_nifti_gz, is_uncompressed_nifti, parse_payload_coordinates, subject_label_to_uuid_v4,
-    SmartManifest,
+    SmartManifest, is_nifti_gz, is_uncompressed_nifti, parse_payload_coordinates,
+    subject_label_to_uuid_v4,
 };
 use crate::smart::segmentation::{SegmentationKeys, SegmentationType};
 use crate::smart::{ComplianceReport, ComplianceViolation};
-use crate::storage::tree::TreeNode;
 use crate::storage::RepoLayout;
+use crate::storage::tree::TreeNode;
 use crate::views::brats::BratsStandard;
-use crate::views::dicom::{make_ephemeral_stage, sanitize_slug, DicomStandard};
+use crate::views::dicom::{DicomStandard, make_ephemeral_stage, sanitize_slug};
 use crate::views::projection::project_bids_tree;
 use crate::views::traits::{
-    collect_workspace_files, copy_dir_recursive, ConversionReport, ConvertContext,
-    InternalStandard, InternalViewStandard, ProjectedEntry, Standard, StandardId,
+    ConversionReport, ConvertContext, InternalStandard, InternalViewStandard, ProjectedEntry,
+    Standard, StandardId, collect_workspace_files, copy_dir_recursive,
 };
 
-const BIDS_DATATYPES: &[&str] = &["anat", "dwi", "func", "fmap", "perf", "meg", "eeg", "ieeg", "beh", "micr"];
+const BIDS_DATATYPES: &[&str] = &[
+    "anat", "dwi", "func", "fmap", "perf", "meg", "eeg", "ieeg", "beh", "micr",
+];
 
 pub struct BidsStandard;
 
@@ -136,12 +138,13 @@ impl Standard for BidsStandard {
                         "BIDS §3",
                         format!("unexpected top-level file '{fname}' in BIDS root"),
                     )
-                    .with_hint("Place subject data under 'sub-<label>/' or derivatives under 'derivatives/<pipeline>/'"),
+                    .with_hint(
+                        "Place subject data under 'sub-<label>/' or derivatives under 'derivatives/<pipeline>/'",
+                    ),
                 );
                 continue;
             }
 
-            // Check uncompressed `.nii` (disallowed in SMART v0.1.0-rc conformance)
             if is_uncompressed_nifti(fname) {
                 violations.push(
                     ComplianceViolation::new(
@@ -155,7 +158,6 @@ impl Standard for BidsStandard {
                 continue;
             }
 
-            // Derivatives tree: `derivatives/<pipeline>/...`
             if segs[0] == "derivatives" {
                 if segs.len() < 3 {
                     violations.push(ComplianceViolation::new(
@@ -174,19 +176,16 @@ impl Standard for BidsStandard {
                 continue;
             }
 
-            // Raw BIDS subject folder: MUST start with `sub-<alnum>`
             if !segs[0].starts_with("sub-") || segs[0].len() <= 4 || !is_bids_label(&segs[0][4..]) {
-                violations.push(
-                    ComplianceViolation::new(
-                        "BIDS_INVALID_SUBJECT_DIR",
-                        rel,
-                        "BIDS §3.2",
-                        format!(
-                            "top-level folder '{}' must match 'sub-<alphanumeric>' (no hyphens/underscores in label)",
-                            segs[0]
-                        ),
+                violations.push(ComplianceViolation::new(
+                    "BIDS_INVALID_SUBJECT_DIR",
+                    rel,
+                    "BIDS §3.2",
+                    format!(
+                        "top-level folder '{}' must match 'sub-<alphanumeric>' (no hyphens/underscores in label)",
+                        segs[0]
                     ),
-                );
+                ));
                 continue;
             }
 
@@ -204,7 +203,6 @@ impl Standard for BidsStandard {
                 idx += 1;
             }
 
-            // Allow subject/session-level metadata files like `sub-01_scans.tsv`
             if idx == segs.len() - 1 {
                 if fname.ends_with(".json") {
                     validate_json(rel, &abs, &mut violations);
@@ -228,7 +226,10 @@ impl Standard for BidsStandard {
                     "BIDS_FILENAME_SUBJECT_MISMATCH",
                     rel,
                     "BIDS §3.4",
-                    format!("filename '{fname}' must start with subject entity '{}'", segs[0]),
+                    format!(
+                        "filename '{fname}' must start with subject entity '{}'",
+                        segs[0]
+                    ),
                 ));
             }
 
@@ -236,14 +237,15 @@ impl Standard for BidsStandard {
                 validate_json(rel, &abs, &mut violations);
             } else if is_nifti_gz(fname) {
                 validate_nifti_readable(rel, &abs, &mut violations);
-                if datatype == "dwi" && fname.ends_with("_dwi.nii.gz") {
-                    let stem = abs.with_file_name(fname.strip_suffix(".nii.gz").unwrap());
-                    dwi_stems.insert(stem);
+                if datatype == "dwi"
+                    && let Some(stem_name) = fname.strip_suffix(".nii.gz")
+                    && stem_name.ends_with("_dwi")
+                {
+                    dwi_stems.insert(abs.with_file_name(stem_name));
                 }
             }
         }
 
-        // Verify required `bval`/`bvec` sidecars for DWI volumes
         for stem in dwi_stems {
             let bval = stem.with_extension("bval");
             let bvec = stem.with_extension("bvec");
@@ -269,13 +271,6 @@ impl Standard for BidsStandard {
         ))
     }
 
-    /// BIDS -> SMART v0.1.0-rc:
-    /// - Maps `dataset_description.json` -> `smart.json` + root `_meta.json`.
-    /// - Maps `participants.tsv` attributes + original `bids_subject_id` into subject `_meta.json`.
-    /// - Maps `sub-<label>/[ses-<label>/]<datatype>/<file>` -> `data/open/<uuid>/<study>/<datatype>/<file>`
-    ///   (preserving original NIfTI version; scrubbing PHI headers under `data/open/`).
-    /// - Maps `derivatives/<pipeline>/.../*_{dseg,probseg}.nii.gz` -> `segmentation/<pipeline>/<uuid>/<study>/<datatype>/<file>`
-    ///   and synthesizes `segmentation/segmentation_keys.json` if labels exist.
     fn to_smart(
         &self,
         src_dir: &Path,
@@ -285,14 +280,19 @@ impl Standard for BidsStandard {
         fs::create_dir_all(dst_smart_dir).map_err(|e| e.to_string())?;
         let mut written = 0usize;
 
-        // 1. Root `smart.json` + `_meta.json` from `dataset_description.json`
         let mut smart_manifest = SmartManifest::default();
         let mut root_meta = Map::new();
-        if let Ok(dd_bytes) = fs::read(src_dir.join("dataset_description.json")) {
-            if let Ok(Value::Object(dd_obj)) = serde_json::from_slice::<Value>(&dd_bytes) {
-                smart_manifest.name = dd_obj.get("Name").and_then(|v| v.as_str()).map(String::from);
-                root_meta.insert("bids_dataset_description".to_string(), Value::Object(dd_obj));
-            }
+        if let Ok(dd_bytes) = fs::read(src_dir.join("dataset_description.json"))
+            && let Ok(Value::Object(dd_obj)) = serde_json::from_slice::<Value>(&dd_bytes)
+        {
+            smart_manifest.name = dd_obj
+                .get("Name")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            root_meta.insert(
+                "bids_dataset_description".to_string(),
+                Value::Object(dd_obj),
+            );
         }
         fs::write(
             dst_smart_dir.join("smart.json"),
@@ -302,15 +302,12 @@ impl Standard for BidsStandard {
         written += 1;
 
         if !root_meta.is_empty() {
-            fs::write(
-                dst_smart_dir.join("_meta.json"),
-                serde_json::to_vec_pretty(&Value::Object(root_meta)).unwrap(),
-            )
-            .map_err(|e| e.to_string())?;
+            let bytes =
+                serde_json::to_vec_pretty(&Value::Object(root_meta)).map_err(|e| e.to_string())?;
+            fs::write(dst_smart_dir.join("_meta.json"), bytes).map_err(|e| e.to_string())?;
             written += 1;
         }
 
-        // Parse `participants.tsv` per-subject attributes
         let participant_attrs = parse_participants_tsv(&src_dir.join("participants.tsv"));
 
         let files = collect_workspace_files(src_dir).map_err(|e| e.to_string())?;
@@ -319,7 +316,9 @@ impl Standard for BidsStandard {
         let mut seg_is_prob = false;
 
         for abs in &files {
-            let Ok(rel) = abs.strip_prefix(src_dir) else { continue };
+            let Ok(rel) = abs.strip_prefix(src_dir) else {
+                continue;
+            };
             let rel_s = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
@@ -328,16 +327,12 @@ impl Standard for BidsStandard {
             let segs: Vec<&str> = rel_s.split('/').collect();
             let fname = *segs.last().unwrap_or(&"");
 
-            if segs.len() == 1 {
+            if segs.len() == 1 || fname.ends_with(".json") {
                 continue;
             }
 
-            // Skip standalone BIDS `.json` sidecars during main pass; they are attached to their paired payload
-            if fname.ends_with(".json") {
-                continue;
-            }
-
-            let (task, source, sub_seg, ses_opt, datatype, inst_name) = if segs[0] == "derivatives" {
+            let (task, source, sub_seg, ses_opt, datatype, inst_name) = if segs[0] == "derivatives"
+            {
                 if segs.len() < 4 {
                     continue;
                 }
@@ -347,7 +342,8 @@ impl Standard for BidsStandard {
                     continue;
                 }
                 let (ses, dt) = extract_ses_and_datatype(&segs[3..segs.len() - 1]);
-                let is_mask = fname.contains("_dseg") || fname.contains("_probseg") || fname.contains("_seg");
+                let is_mask =
+                    fname.contains("_dseg") || fname.contains("_probseg") || fname.contains("_seg");
                 if is_mask {
                     has_seg = true;
                     if fname.contains("_probseg") {
@@ -355,7 +351,14 @@ impl Standard for BidsStandard {
                     }
                 }
                 let t = if is_mask { "segmentation" } else { "data" };
-                (t.to_string(), pipeline, sub.to_string(), ses, dt, fname.to_string())
+                (
+                    t.to_string(),
+                    pipeline,
+                    sub.to_string(),
+                    ses,
+                    dt,
+                    fname.to_string(),
+                )
             } else if segs[0].starts_with("sub-") {
                 let (ses, dt) = extract_ses_and_datatype(&segs[1..segs.len() - 1]);
                 (
@@ -380,25 +383,21 @@ impl Standard for BidsStandard {
             let series_dir = subj_dir.join(&study_seg).join(&series_seg);
             fs::create_dir_all(&series_dir).map_err(|e| e.to_string())?;
 
-            // Subject `_meta.json`
             if wrote_subject_meta.insert((task.clone(), source.clone(), subject_uuid.clone())) {
                 let mut sm = Map::new();
-                sm.insert("bids_subject_id".to_string(), Value::String(bids_label.clone()));
+                sm.insert("bids_subject_id".to_string(), Value::String(bids_label));
                 sm.insert("bids_sessionless".to_string(), Value::Bool(sessionless));
                 if let Some(attrs) = participant_attrs.get(&sub_seg) {
                     sm.insert("participants".to_string(), Value::Object(attrs.clone()));
                 }
-                fs::write(
-                    subj_dir.join("_meta.json"),
-                    serde_json::to_vec_pretty(&Value::Object(sm)).unwrap(),
-                )
-                .map_err(|e| e.to_string())?;
+                let sm_bytes =
+                    serde_json::to_vec_pretty(&Value::Object(sm)).map_err(|e| e.to_string())?;
+                fs::write(subj_dir.join("_meta.json"), sm_bytes).map_err(|e| e.to_string())?;
                 written += 1;
             }
 
             let dst_file = series_dir.join(&inst_name);
             if is_nifti_gz(&inst_name) {
-                // SMART keeps uploaded NIfTI in its original version! Scrub PHI headers if `data/open/`.
                 let mut vol = NiftiVolume::read_from_path(abs).map_err(|e| e.to_string())?;
                 if task == "data" && source == "open" {
                     vol.scrub_phi_headers();
@@ -410,7 +409,6 @@ impl Standard for BidsStandard {
             }
             written += 1;
 
-            // Attach matching BIDS `.json` sidecar (if any) into `<exact_filename>.meta.json`
             let stem = inst_name
                 .strip_suffix(".nii.gz")
                 .or_else(|| inst_name.rsplit_once('.').map(|(s, _)| s))
@@ -425,23 +423,27 @@ impl Standard for BidsStandard {
             } else {
                 Map::new()
             };
-            sidecar_map.insert("bids_datatype".to_string(), Value::String(series_seg.clone()));
-            sidecar_map.insert("bids_original_filename".to_string(), Value::String(inst_name.clone()));
+            sidecar_map.insert("bids_datatype".to_string(), Value::String(series_seg));
+            sidecar_map.insert(
+                "bids_original_filename".to_string(),
+                Value::String(inst_name.clone()),
+            );
             sidecar_map.insert("bids_sessionless".to_string(), Value::Bool(sessionless));
             if let Some(suffix) = extract_bids_suffix(stem) {
                 sidecar_map.insert("bids_suffix".to_string(), Value::String(suffix));
             }
             let meta_dst = series_dir.join(format!("{inst_name}.meta.json"));
-            fs::write(
-                &meta_dst,
-                serde_json::to_vec_pretty(&Value::Object(sidecar_map)).unwrap(),
-            )
-            .map_err(|e| e.to_string())?;
+            let sidecar_bytes = serde_json::to_vec_pretty(&Value::Object(sidecar_map))
+                .map_err(|e| e.to_string())?;
+            fs::write(&meta_dst, sidecar_bytes).map_err(|e| e.to_string())?;
             written += 1;
         }
 
-        // Synthesize `segmentation/segmentation_keys.json` if derivatives masks were imported
-        if has_seg && !dst_smart_dir.join("segmentation/segmentation_keys.json").is_file() {
+        if has_seg
+            && !dst_smart_dir
+                .join("segmentation/segmentation_keys.json")
+                .is_file()
+        {
             let mut value = BTreeMap::new();
             value.insert("0".to_string(), "background".to_string());
             value.insert("1".to_string(), "roi".to_string());
@@ -459,9 +461,10 @@ impl Standard for BidsStandard {
                 codes: None,
             };
             fs::create_dir_all(dst_smart_dir.join("segmentation")).map_err(|e| e.to_string())?;
+            let sk_bytes = serde_json::to_vec_pretty(&sk).map_err(|e| e.to_string())?;
             fs::write(
                 dst_smart_dir.join("segmentation/segmentation_keys.json"),
-                serde_json::to_vec_pretty(&sk).unwrap(),
+                sk_bytes,
             )
             .map_err(|e| e.to_string())?;
             written += 1;
@@ -476,11 +479,6 @@ impl Standard for BidsStandard {
         })
     }
 
-    /// SMART -> BIDS:
-    /// - Synthesizes `dataset_description.json` and `participants.tsv`.
-    /// - Emits NIfTI-1 `.nii.gz` whenever dimensions fit `i16::MAX`, otherwise NIfTI-2 (per user's rule).
-    /// - Projects `data/*` -> `sub-<label>/[ses-<label>/]<datatype>/<sub_ses_suffix>.nii.gz` + `.json`.
-    /// - Projects `segmentation/<source>/*` -> `derivatives/<source>/sub-<label>/[ses-<label>/]<datatype>/..._dseg.nii.gz` + `.json`.
     fn from_smart(
         &self,
         src_smart_dir: &Path,
@@ -490,7 +488,6 @@ impl Standard for BidsStandard {
         fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
         let mut written = 0usize;
 
-        // 1. Write `dataset_description.json`
         let root_meta = resolve_effective_meta_on_disk(src_smart_dir, "", false)
             .unwrap_or(Value::Object(Map::new()));
         let dd_val = if let Some(existing) = root_meta.get("bids_dataset_description") {
@@ -507,11 +504,8 @@ impl Standard for BidsStandard {
                 "DatasetType": "raw"
             })
         };
-        fs::write(
-            dst_dir.join("dataset_description.json"),
-            serde_json::to_vec_pretty(&dd_val).unwrap(),
-        )
-        .map_err(|e| e.to_string())?;
+        let dd_bytes = serde_json::to_vec_pretty(&dd_val).map_err(|e| e.to_string())?;
+        fs::write(dst_dir.join("dataset_description.json"), dd_bytes).map_err(|e| e.to_string())?;
         written += 1;
 
         let files = collect_workspace_files(src_smart_dir).map_err(|e| e.to_string())?;
@@ -520,9 +514,11 @@ impl Standard for BidsStandard {
 
         for abs in &files {
             if abs.is_dir() {
-                continue; // Atomic OME-Zarr not representable inside standard volumetric BIDS
+                continue;
             }
-            let Ok(rel) = abs.strip_prefix(src_smart_dir) else { continue };
+            let Ok(rel) = abs.strip_prefix(src_smart_dir) else {
+                continue;
+            };
             let rel_s = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
@@ -569,7 +565,11 @@ impl Standard for BidsStandard {
                         .chars()
                         .filter(|c| c.is_ascii_alphanumeric())
                         .collect();
-                    if clean.is_empty() { "01".to_string() } else { clean }
+                    if clean.is_empty() {
+                        "01".to_string()
+                    } else {
+                        clean
+                    }
                 })
             };
 
@@ -589,17 +589,15 @@ impl Standard for BidsStandard {
                 if created_deriv_dd.insert(pipeline.clone()) {
                     let pdir = dst_dir.join("derivatives").join(&pipeline);
                     fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
-                    fs::write(
-                        pdir.join("dataset_description.json"),
-                        serde_json::to_vec_pretty(&serde_json::json!({
-                            "Name": format!("SMART derivative {pipeline}"),
-                            "BIDSVersion": "1.9.0",
-                            "DatasetType": "derivative",
-                            "GeneratedBy": [{"Name": pipeline}]
-                        }))
-                        .unwrap(),
-                    )
+                    let deriv_dd = serde_json::to_vec_pretty(&serde_json::json!({
+                        "Name": format!("SMART derivative {pipeline}"),
+                        "BIDSVersion": "1.9.0",
+                        "DatasetType": "derivative",
+                        "GeneratedBy": [{"Name": pipeline}]
+                    }))
                     .map_err(|e| e.to_string())?;
+                    fs::write(pdir.join("dataset_description.json"), deriv_dd)
+                        .map_err(|e| e.to_string())?;
                     written += 1;
                 }
                 let mut d = dst_dir
@@ -630,7 +628,6 @@ impl Standard for BidsStandard {
             let dst_file = out_dir.join(&bids_fname);
 
             if is_nifti_gz(fname) {
-                // User's locked rule: BIDS gets NIfTI-1 if dims fit, otherwise NIfTI-2!
                 let vol = NiftiVolume::read_from_path(abs).map_err(|e| e.to_string())?;
                 let target_ver = if vol.fits_nifti1() {
                     NiftiVersion::Nifti1
@@ -641,17 +638,14 @@ impl Standard for BidsStandard {
                     .map_err(|e| e.to_string())?;
                 written += 1;
 
-                // Emit clean BIDS JSON sidecar with TR/TE in seconds
                 let sidecar = build_bids_sidecar_json(eff_meta);
                 let sidecar_name = format!(
                     "{}.json",
                     bids_fname.strip_suffix(".nii.gz").unwrap_or(&bids_fname)
                 );
-                fs::write(
-                    out_dir.join(sidecar_name),
-                    serde_json::to_vec_pretty(&Value::Object(sidecar)).unwrap(),
-                )
-                .map_err(|e| e.to_string())?;
+                let sc_bytes = serde_json::to_vec_pretty(&Value::Object(sidecar))
+                    .map_err(|e| e.to_string())?;
+                fs::write(out_dir.join(sidecar_name), sc_bytes).map_err(|e| e.to_string())?;
                 written += 1;
             } else {
                 fs::copy(abs, &dst_file).map_err(|e| e.to_string())?;
@@ -659,7 +653,6 @@ impl Standard for BidsStandard {
             }
         }
 
-        // Write `participants.tsv`
         if !participants.is_empty() {
             let mut extra_cols: BTreeSet<String> = BTreeSet::new();
             for attrs in participants.values() {
@@ -680,10 +673,7 @@ impl Standard for BidsStandard {
                 tsv.push_str(pid);
                 for c in &cols {
                     tsv.push('\t');
-                    let val = attrs
-                        .get(c)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("n/a");
+                    let val = attrs.get(c).and_then(|v| v.as_str()).unwrap_or("n/a");
                     tsv.push_str(val);
                 }
                 tsv.push('\n');
@@ -718,14 +708,10 @@ impl InternalViewStandard for BidsStandard {
         ctx: &ConvertContext<'_>,
     ) -> Result<ConversionReport, String> {
         let tmp = make_ephemeral_stage("bids_to_dicom")?;
-        let res = (|| {
-            self.to_smart(src_dir, &tmp, ctx)?;
-            let mut r = DicomStandard.from_smart(&tmp, dst_dir, ctx)?;
-            r.from_standard = "BIDS".to_string();
-            Ok(r)
-        })();
-        let _ = fs::remove_dir_all(&tmp);
-        res
+        self.to_smart(src_dir, tmp.path(), ctx)?;
+        let mut r = DicomStandard.from_smart(tmp.path(), dst_dir, ctx)?;
+        r.from_standard = "BIDS".to_string();
+        Ok(r)
     }
 
     fn to_bids(
@@ -755,14 +741,10 @@ impl InternalViewStandard for BidsStandard {
         ctx: &ConvertContext<'_>,
     ) -> Result<ConversionReport, String> {
         let tmp = make_ephemeral_stage("bids_to_brats")?;
-        let res = (|| {
-            self.to_smart(src_dir, &tmp, ctx)?;
-            let mut r = BratsStandard.from_smart(&tmp, dst_dir, ctx)?;
-            r.from_standard = "BIDS".to_string();
-            Ok(r)
-        })();
-        let _ = fs::remove_dir_all(&tmp);
-        res
+        self.to_smart(src_dir, tmp.path(), ctx)?;
+        let mut r = BratsStandard.from_smart(tmp.path(), dst_dir, ctx)?;
+        r.from_standard = "BIDS".to_string();
+        Ok(r)
     }
 }
 
@@ -848,15 +830,15 @@ pub(crate) fn derive_bids_filename(
     orig_fname: &str,
     eff_meta: Option<&Map<String, Value>>,
 ) -> String {
-    if let Some(orig) = eff_meta.and_then(|m| m.get("bids_original_filename").and_then(|v| v.as_str())) {
-        if orig.starts_with(sub_folder) {
-            return orig.to_string();
-        }
+    if let Some(orig) =
+        eff_meta.and_then(|m| m.get("bids_original_filename").and_then(|v| v.as_str()))
+        && orig.starts_with(sub_folder)
+    {
+        return orig.to_string();
     }
     let ext = if orig_fname.ends_with(".nii.gz") {
         ".nii.gz"
     } else if orig_fname.contains('.') {
-        // preserve `.bval`, `.bvec`, `.tsv`, etc.
         return match ses_label {
             Some(ses) => format!("{sub_folder}_ses-{ses}_{orig_fname}"),
             None => format!("{sub_folder}_{orig_fname}"),
@@ -935,19 +917,17 @@ fn build_bids_sidecar_json(eff_meta: Option<&Map<String, Value>>) -> Map<String,
             out.insert(key.to_string(), v.clone());
         }
     }
-    if !out.contains_key("RepetitionTime") {
-        if let Some(tr_ms) = m.get("RepetitionTimeMs").and_then(|v| v.as_f64()) {
-            if let Some(n) = serde_json::Number::from_f64(tr_ms / 1000.0) {
-                out.insert("RepetitionTime".to_string(), Value::Number(n));
-            }
-        }
+    if !out.contains_key("RepetitionTime")
+        && let Some(tr_ms) = m.get("RepetitionTimeMs").and_then(|v| v.as_f64())
+        && let Some(n) = serde_json::Number::from_f64(tr_ms / 1000.0)
+    {
+        out.insert("RepetitionTime".to_string(), Value::Number(n));
     }
-    if !out.contains_key("EchoTime") {
-        if let Some(te_ms) = m.get("EchoTimeMs").and_then(|v| v.as_f64()) {
-            if let Some(n) = serde_json::Number::from_f64(te_ms / 1000.0) {
-                out.insert("EchoTime".to_string(), Value::Number(n));
-            }
-        }
+    if !out.contains_key("EchoTime")
+        && let Some(te_ms) = m.get("EchoTimeMs").and_then(|v| v.as_f64())
+        && let Some(n) = serde_json::Number::from_f64(te_ms / 1000.0)
+    {
+        out.insert("EchoTime".to_string(), Value::Number(n));
     }
     out
 }

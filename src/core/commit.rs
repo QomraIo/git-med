@@ -1,12 +1,14 @@
 use std::path::Path;
 
+use crate::core::env_config::resolve_author;
+use crate::storage::RepoLayout;
 use crate::storage::commit::{
-    load_shallow_boundaries, read_commit, resolve_head, write_branch_ref, Commit,
+    Commit, load_shallow_boundaries, read_commit, resolve_head, write_branch_ref,
 };
 use crate::storage::hash::ObjectHash;
 use crate::storage::lfs::is_lfs_purged;
-use crate::storage::tree::{EntryKind, TreeNode};
-use crate::storage::RepoLayout;
+use crate::storage::object::atomic_write_replace;
+use crate::storage::tree::TreeNode;
 
 /// Create a SHA-256 commit from the current `.git-med/index` and advance HEAD / active branch ref.
 pub fn commit_in(
@@ -33,13 +35,7 @@ pub fn commit_in(
 
     let (symref_opt, parent_opt) = resolve_head(&layout).map_err(|e| e.to_string())?;
     let parents: Vec<ObjectHash> = parent_opt.into_iter().collect();
-    let author_str = author
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| std::env::var("GIT_MED_AUTHOR").ok())
-        .or_else(|| std::env::var("USER").ok())
-        .unwrap_or_else(|| "git-med".to_string());
+    let author_str = resolve_author(author);
 
     let commit = Commit::new(tree_hash, parents, author_str, clean_msg);
     let commit_hash = commit
@@ -50,7 +46,8 @@ pub fn commit_in(
         let short = ref_name.strip_prefix("refs/heads/").unwrap_or(&ref_name);
         write_branch_ref(&layout, short, &commit_hash).map_err(|e| e.to_string())?;
     } else {
-        std::fs::write(layout.head_path(), format!("{}\n", commit_hash.to_hex()))
+        let head_path = layout.head_path();
+        atomic_write_replace(&head_path, format!("{}\n", commit_hash.to_hex()).as_bytes())
             .map_err(|e| e.to_string())?;
     }
 
@@ -90,7 +87,8 @@ pub fn status_in(repo_root: &Path) -> Result<String, String> {
     let mut out = format!(
         "On branch {branch_label} (view: {view}, partial-lfs: {})\nHEAD: {}\nIndexed entries: {} (LFS hydrated: {}, dehydrated: {}, purged: {})\n",
         layout.is_partial_lfs(),
-        head.map(|h| h.to_hex()).unwrap_or_else(|| "<unborn>".to_string()),
+        head.map(|h| h.to_hex())
+            .unwrap_or_else(|| "<unborn>".to_string()),
         flat.len(),
         hydrated,
         dehydrated.len(),
@@ -180,6 +178,3 @@ pub fn commit_cli(args: &[String]) {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _keep_kind(_: EntryKind) {}

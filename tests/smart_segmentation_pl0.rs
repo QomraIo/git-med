@@ -2,7 +2,7 @@ mod common;
 
 use common::{make_multilayer_4d_mask, make_probabilistic_4d_mask, make_seg_keys};
 
-use git_med::smart::pl0::{parse_pl0, Pl0Expr};
+use git_med::smart::pl0::{Pl0Expr, parse_pl0};
 use git_med::smart::segmentation::{SegmentationKeys, SegmentationType};
 
 #[test]
@@ -90,12 +90,17 @@ fn pl0_parser_precedence_and_deterministic_and_probabilistic_eval() {
     assert_eq!(planes.len(), 2);
     let res = multi_schema.evaluate_composites_f64(&planes, None).unwrap();
     // idx % 3 == 0 -> class 1, idx % 2 == 0 -> class 2
-    for idx in 0..32 {
-        let is_1 = idx % 3 == 0;
-        let is_2 = idx % 2 == 0;
-        assert_eq!(res["both"][idx], is_1 && is_2);
-        assert_eq!(res["only_tumor"][idx], is_1 && !is_2);
-        assert_eq!(res["union_all"][idx], is_1 || is_2);
+    for (idx, (&both, (&only_tumor, &union_all))) in res["both"]
+        .iter()
+        .zip(res["only_tumor"].iter().zip(res["union_all"].iter()))
+        .enumerate()
+        .take(32)
+    {
+        let is_1 = idx.is_multiple_of(3);
+        let is_2 = idx.is_multiple_of(2);
+        assert_eq!(both, is_1 && is_2);
+        assert_eq!(only_tumor, is_1 && !is_2);
+        assert_eq!(union_all, is_1 || is_2);
     }
 
     // Probabilistic 4D volume evaluation (default threshold 0.5, axis=-1 sorted by layer)
@@ -111,12 +116,19 @@ fn pl0_parser_precedence_and_deterministic_and_probabilistic_eval() {
     assert_eq!(prob_schema.expected_trailing_planes(), Some(3));
     let prob_vol = make_probabilistic_4d_mask([4, 4, 2]);
     let prob_planes = prob_vol.trailing_axis_planes_f64(false);
-    let pres = prob_schema.evaluate_composites_f64(&prob_planes, None).unwrap();
-    for idx in 0..32 {
-        let p1 = idx % 4 == 0; // 0.85 >= 0.5
+    let pres = prob_schema
+        .evaluate_composites_f64(&prob_planes, None)
+        .unwrap();
+    for (idx, (&tumor_core, &whole_tumor)) in pres["tumor_core"]
+        .iter()
+        .zip(pres["whole_tumor"].iter())
+        .enumerate()
+        .take(32)
+    {
+        let p1 = idx.is_multiple_of(4); // 0.85 >= 0.5
         let p2 = idx % 4 == 1; // 0.75 >= 0.5
-        let p3 = idx % 2 == 0; // 0.60 >= 0.5
-        assert_eq!(pres["tumor_core"][idx], p1 || p3);
-        assert_eq!(pres["whole_tumor"][idx], p1 || p2 || p3);
+        let p3 = idx.is_multiple_of(2); // 0.60 >= 0.5
+        assert_eq!(tumor_core, p1 || p3);
+        assert_eq!(whole_tumor, p1 || p2 || p3);
     }
 }

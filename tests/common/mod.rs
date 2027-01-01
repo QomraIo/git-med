@@ -11,7 +11,7 @@ use dicom_dictionary_std::tags;
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
 
 use git_med::codecs::affine::Mat4;
-use git_med::codecs::dicom::{write_dicom_slice, DicomSliceWriteParams};
+use git_med::codecs::dicom::{DicomSliceWriteParams, write_dicom_slice};
 use git_med::codecs::nifti::{NiftiDType, NiftiVersion, NiftiVolume};
 use git_med::core::init::init_at;
 use git_med::smart::segmentation::{SegmentationKeys, SegmentationType};
@@ -41,7 +41,10 @@ pub fn write_minimal_ome_zarr(dir: &Path, name: &str, shape: [usize; 2]) -> std:
             }]
         }]
     });
-    fs::write(dir.join(".zattrs"), serde_json::to_vec_pretty(&zattrs).unwrap())?;
+    fs::write(
+        dir.join(".zattrs"),
+        serde_json::to_vec_pretty(&zattrs).unwrap(),
+    )?;
     let zarray = serde_json::json!({
         "zarr_format": 2,
         "shape": [shape[0], shape[1]],
@@ -52,7 +55,10 @@ pub fn write_minimal_ome_zarr(dir: &Path, name: &str, shape: [usize; 2]) -> std:
         "order": "C",
         "filters": null
     });
-    fs::write(dir.join("0/.zarray"), serde_json::to_vec_pretty(&zarray).unwrap())?;
+    fs::write(
+        dir.join("0/.zarray"),
+        serde_json::to_vec_pretty(&zarray).unwrap(),
+    )?;
     let chunk: Vec<u8> = (0..(shape[0] * shape[1]))
         .map(|i| ((i * 17 + 5) % 251) as u8)
         .collect();
@@ -189,9 +195,27 @@ pub fn make_probabilistic_4d_mask(dims: [usize; 3]) -> NiftiVolume {
     for plane in 0..3 {
         for idx in 0..plane_len {
             let prob: f32 = match plane {
-                0 => if idx % 4 == 0 { 0.85 } else { 0.15 }, // class 1
-                1 => if idx % 4 == 1 { 0.75 } else { 0.25 }, // class 2
-                _ => if idx % 2 == 0 { 0.60 } else { 0.10 }, // class 3
+                0 => {
+                    if idx % 4 == 0 {
+                        0.85
+                    } else {
+                        0.15
+                    }
+                } // class 1
+                1 => {
+                    if idx % 4 == 1 {
+                        0.75
+                    } else {
+                        0.25
+                    }
+                } // class 2
+                _ => {
+                    if idx % 2 == 0 {
+                        0.60
+                    } else {
+                        0.10
+                    }
+                } // class 3
             };
             raw.extend_from_slice(&prob.to_le_bytes());
         }
@@ -292,9 +316,11 @@ pub fn write_htj2k_compressed_dicom(dst_path: &Path, width: u32, height: u32) ->
     }
 
     let mut cs = Codestream::new();
-    cs.access_siz_mut().set_image_extent(Point::new(width, height));
+    cs.access_siz_mut()
+        .set_image_extent(Point::new(width, height));
     cs.access_siz_mut().set_num_components(1);
-    cs.access_siz_mut().set_comp_info(0, Point::new(1, 1), 8, false);
+    cs.access_siz_mut()
+        .set_comp_info(0, Point::new(1, 1), 8, false);
     cs.access_siz_mut().set_tile_size(Size::new(width, height));
     cs.access_cod_mut().set_num_decomposition(1);
     cs.access_cod_mut().set_reversible(true);
@@ -305,33 +331,114 @@ pub fn write_htj2k_compressed_dicom(dst_path: &Path, width: u32, height: u32) ->
     cs.write_headers(&mut outfile, &[]).unwrap();
     for y in 0..height as usize {
         let start = y * width as usize;
-        cs.exchange(&pixels_i32[start..start + width as usize], 0).unwrap();
+        cs.exchange(&pixels_i32[start..start + width as usize], 0)
+            .unwrap();
     }
     cs.flush(&mut outfile).unwrap();
     let j2k_bytes = outfile.get_data().to_vec();
 
     let mut obj = InMemDicomObject::new_empty();
     let sop_uid = "1.2.826.0.1.3680043.8.498.77777";
-    obj.put(DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.4")));
-    obj.put(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(sop_uid)));
-    obj.put(DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("MR")));
-    obj.put(DataElement::new(tags::PATIENT_ID, VR::LO, PrimitiveValue::from("PAT-HTJ2K")));
-    obj.put(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.2.826.0.1.3680043.8.498.77770")));
-    obj.put(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from("1.2.826.0.1.3680043.8.498.77771")));
-    obj.put(DataElement::new(tags::SERIES_DESCRIPTION, VR::LO, PrimitiveValue::from("T1w_HTJ2K")));
-    obj.put(DataElement::new(tags::INSTANCE_NUMBER, VR::IS, PrimitiveValue::from("1")));
-    obj.put(DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16)));
-    obj.put(DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, PrimitiveValue::from("MONOCHROME2")));
-    obj.put(DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(height as u16)));
-    obj.put(DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(width as u16)));
-    obj.put(DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(8u16)));
-    obj.put(DataElement::new(tags::BITS_STORED, VR::US, PrimitiveValue::from(8u16)));
-    obj.put(DataElement::new(tags::HIGH_BIT, VR::US, PrimitiveValue::from(7u16)));
-    obj.put(DataElement::new(tags::PIXEL_REPRESENTATION, VR::US, PrimitiveValue::from(0u16)));
-    obj.put(DataElement::new(tags::PIXEL_SPACING, VR::DS, PrimitiveValue::from("1.0\\1.0")));
-    obj.put(DataElement::new(tags::SLICE_THICKNESS, VR::DS, PrimitiveValue::from("2.0")));
-    obj.put(DataElement::new(tags::IMAGE_POSITION_PATIENT, VR::DS, PrimitiveValue::from("0.0\\0.0\\0.0")));
-    obj.put(DataElement::new(tags::IMAGE_ORIENTATION_PATIENT, VR::DS, PrimitiveValue::from("1\\0\\0\\0\\1\\0")));
+    obj.put(DataElement::new(
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.4"),
+    ));
+    obj.put(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(sop_uid),
+    ));
+    obj.put(DataElement::new(
+        tags::MODALITY,
+        VR::CS,
+        PrimitiveValue::from("MR"),
+    ));
+    obj.put(DataElement::new(
+        tags::PATIENT_ID,
+        VR::LO,
+        PrimitiveValue::from("PAT-HTJ2K"),
+    ));
+    obj.put(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from("1.2.826.0.1.3680043.8.498.77770"),
+    ));
+    obj.put(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from("1.2.826.0.1.3680043.8.498.77771"),
+    ));
+    obj.put(DataElement::new(
+        tags::SERIES_DESCRIPTION,
+        VR::LO,
+        PrimitiveValue::from("T1w_HTJ2K"),
+    ));
+    obj.put(DataElement::new(
+        tags::INSTANCE_NUMBER,
+        VR::IS,
+        PrimitiveValue::from("1"),
+    ));
+    obj.put(DataElement::new(
+        tags::SAMPLES_PER_PIXEL,
+        VR::US,
+        PrimitiveValue::from(1u16),
+    ));
+    obj.put(DataElement::new(
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        PrimitiveValue::from("MONOCHROME2"),
+    ));
+    obj.put(DataElement::new(
+        tags::ROWS,
+        VR::US,
+        PrimitiveValue::from(height as u16),
+    ));
+    obj.put(DataElement::new(
+        tags::COLUMNS,
+        VR::US,
+        PrimitiveValue::from(width as u16),
+    ));
+    obj.put(DataElement::new(
+        tags::BITS_ALLOCATED,
+        VR::US,
+        PrimitiveValue::from(8u16),
+    ));
+    obj.put(DataElement::new(
+        tags::BITS_STORED,
+        VR::US,
+        PrimitiveValue::from(8u16),
+    ));
+    obj.put(DataElement::new(
+        tags::HIGH_BIT,
+        VR::US,
+        PrimitiveValue::from(7u16),
+    ));
+    obj.put(DataElement::new(
+        tags::PIXEL_REPRESENTATION,
+        VR::US,
+        PrimitiveValue::from(0u16),
+    ));
+    obj.put(DataElement::new(
+        tags::PIXEL_SPACING,
+        VR::DS,
+        PrimitiveValue::from("1.0\\1.0"),
+    ));
+    obj.put(DataElement::new(
+        tags::SLICE_THICKNESS,
+        VR::DS,
+        PrimitiveValue::from("2.0"),
+    ));
+    obj.put(DataElement::new(
+        tags::IMAGE_POSITION_PATIENT,
+        VR::DS,
+        PrimitiveValue::from("0.0\\0.0\\0.0"),
+    ));
+    obj.put(DataElement::new(
+        tags::IMAGE_ORIENTATION_PATIENT,
+        VR::DS,
+        PrimitiveValue::from("1\\0\\0\\0\\1\\0"),
+    ));
     obj.put(DataElement::new(
         tags::PIXEL_DATA,
         VR::OB,
@@ -380,7 +487,13 @@ pub fn populate_smart_workspace(root: &Path) -> (String, String, String, String)
 
     // T1w NIfTI-1 scan under data/raw
     let scan_rel = format!("data/raw/{sub_uuid}/study-01/series-t1n/t1n.nii.gz");
-    let vol = make_synthetic_nifti(NiftiVersion::Nifti1, [8, 8, 4], oblique_ras_affine(), 1.0, 0.0);
+    let vol = make_synthetic_nifti(
+        NiftiVersion::Nifti1,
+        [8, 8, 4],
+        oblique_ras_affine(),
+        1.0,
+        0.0,
+    );
     vol.write_nii_gz(&root.join(&scan_rel), Some(NiftiVersion::Nifti1))
         .unwrap();
     fs::write(
@@ -430,7 +543,13 @@ pub fn populate_bids_workspace(root: &Path) {
         .unwrap(),
     )
     .unwrap();
-    let vol = make_synthetic_nifti(NiftiVersion::Nifti1, [8, 8, 4], oblique_ras_affine(), 1.0, 0.0);
+    let vol = make_synthetic_nifti(
+        NiftiVersion::Nifti1,
+        [8, 8, 4],
+        oblique_ras_affine(),
+        1.0,
+        0.0,
+    );
     vol.write_nii_gz(
         &root.join("sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz"),
         Some(NiftiVersion::Nifti1),

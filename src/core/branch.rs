@@ -5,8 +5,9 @@ use crate::storage::commit::{
     load_tree_from_commit, read_branch_ref, resolve_head, write_branch_ref,
 };
 use crate::storage::hash::ObjectHash;
+use crate::storage::object::atomic_write_replace;
 use crate::storage::tree::TreeNode;
-use crate::storage::RepoLayout;
+use crate::storage::{RepoLayout, validate_branch_name};
 use crate::views::materialize_tree_into_view;
 use crate::views::traits::ConvertContext;
 
@@ -20,9 +21,7 @@ pub fn branch_in(repo_root: &Path, branch_name: &str) -> Result<(), String> {
         .trim()
         .strip_prefix("refs/heads/")
         .unwrap_or(branch_name.trim());
-    if short.is_empty() || short.contains(char::is_whitespace) || short.contains(':') {
-        return Err(format!("invalid branch name '{branch_name}'"));
-    }
+    validate_branch_name(short)?;
 
     let ref_path = layout.refs_heads_dir().join(short);
     let is_new = !ref_path.is_file();
@@ -49,17 +48,15 @@ pub fn branch_in(repo_root: &Path, branch_name: &str) -> Result<(), String> {
         TreeNode::new_root()
     };
 
-    // Update HEAD & ref
-    fs::write(layout.head_path(), format!("ref: refs/heads/{short}\n"))
+    // Update HEAD & ref atomically
+    let head_path = layout.head_path();
+    atomic_write_replace(&head_path, format!("ref: refs/heads/{short}\n").as_bytes())
         .map_err(|e| format!("failed updating HEAD: {e}"))?;
     if is_new {
         if let Some(ch) = target_commit {
             write_branch_ref(&layout, short, &ch).map_err(|e| e.to_string())?;
         } else {
-            if let Some(p) = ref_path.parent() {
-                fs::create_dir_all(p).map_err(|e| e.to_string())?;
-            }
-            fs::write(&ref_path, "").map_err(|e| e.to_string())?;
+            atomic_write_replace(&ref_path, b"").map_err(|e| e.to_string())?;
         }
     }
 

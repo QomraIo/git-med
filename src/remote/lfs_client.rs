@@ -1,32 +1,46 @@
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
+use tokio_util::io::ReaderStream;
 
+use crate::core::env_config::lfs_batch_size;
 use crate::remote::types::{
     LfsDownloadUrlsReq, LfsPurgeReq, LfsPurgeResp, LfsUploadObjectReq, LfsUploadUrlsReq,
     LfsUrlsResp, RemoteError,
 };
 use crate::storage::hash::LfsHash;
 use crate::storage::lfs::{
-    has_lfs_raw, is_lfs_purged, lfs_raw_path, read_lfs_pointer, record_purge_tombstone, LfsKind,
+    LfsKind, has_lfs_raw, is_lfs_purged, lfs_raw_path, read_lfs_pointer, record_purge_tombstone,
 };
-use crate::storage::lfs_tree::{collect_lfs_tree_hashes, read_lfs_tree_node, LfsTreeEntryKind};
+use crate::storage::lfs_tree::{LfsTreeEntryKind, collect_lfs_tree_hashes, read_lfs_tree_node};
 use crate::storage::tree::{EntryKind, TreeNode};
 use crate::storage::{ObjectType, RepoLayout};
 
-/// Outcome of a batched LFS download operation (distinguishes healthy vs `410 Gone` purged hashes).
+/// Download target specifying a BLAKE3 LFS hash, its kind (`Blob` or `Tree`), and an optional
+/// subpath filter (e.g. `"0"` inside `slide.ome.zarr`) for partial OME-Zarr downloads (`M-07`).
+#[derive(Debug, Clone)]
+pub struct LfsDownloadTarget {
+    pub hash: LfsHash,
+    pub kind: LfsKind,
+    pub subpath: Option<String>,
+}
+
+/// Outcome of a batched LFS download operation (distinguishes healthy vs `410 Gone` purged hashes,
+/// including tracking which `LfsKind::Tree` roots had any purged descendant chunk).
 #[derive(Debug, Clone, Default)]
 pub struct LfsDownloadOutcome {
     pub downloaded: Vec<LfsHash>,
     pub skipped_cached: Vec<LfsHash>,
     pub purged: Vec<LfsHash>,
+    /// Any `LfsKind::Tree` root hash whose root OR descendant manifest/chunk was purged (`410 Gone`).
+    pub purged_tree_roots: HashSet<LfsHash>,
 }
 
 /// Upload all raw BLAKE3 LFS objects (single files AND recursive `LfsTreeNode` manifests + chunks)
-/// referenced in `objects_to_pack` via presigned PUT URLs.
+/// referenced in `objects_to_pack` via streaming presigned PUT URLs (constant RAM, `H-11`).
 pub async fn upload_lfs_for_pack_objects(
     http: &reqwest::Client,
     auth_token: Option<&str>,
@@ -35,7 +49,7 @@ pub async fn upload_lfs_for_pack_objects(
     objects: &[(crate::storage::hash::ObjectHash, ObjectType, Vec<u8>)],
 ) -> Result<usize, RemoteError> {
     let mut seen: HashSet<LfsHash> = HashSet::new();
-    let mut uploads: Vec<(LfsHash, LfsUploadObjectReq)> = Vec::new();
+    let mut uploads: Vec<(LfsHash, u64, LfsUploadObjectReq)> = Vec::new();
 
     for (_, obj_type, body) in objects {
         if *obj_type != ObjectType::Lfs {
@@ -70,6 +84,7 @@ pub async fn upload_lfs_for_pack_objects(
             let size = fs::metadata(&raw_path)?.len();
             uploads.push((
                 h,
+                size,
                 LfsUploadObjectReq {
                     hash: h.to_hex(),
                     remote_path: format!("lfs/{}", h.to_hex()),
@@ -85,7 +100,7 @@ pub async fn upload_lfs_for_pack_objects(
 
     let endpoint = format!("{}/lfs/upload-urls", repo_url.trim_end_matches('/'));
     let req_payload = LfsUploadUrlsReq {
-        objects: uploads.iter().map(|(_, u)| u.clone()).collect(),
+        objects: uploads.iter().map(|(_, _, u)| u.clone()).collect(),
     };
     let mut req = http.post(&endpoint).json(&req_payload);
     if let Some(tok) = auth_token {
@@ -95,7 +110,9 @@ pub async fn upload_lfs_for_pack_objects(
     let status = resp.status();
     if status.as_u16() == 410 {
         let txt = resp.text().await.unwrap_or_default();
-        return Err(RemoteError::Protocol(format!("upload rejected (410 Gone / purged): {txt}")));
+        return Err(RemoteError::Protocol(format!(
+            "upload rejected (410 Gone / purged): {txt}"
+        )));
     }
     if !status.is_success() {
         let msg = resp.text().await.unwrap_or_default();
@@ -107,13 +124,22 @@ pub async fn upload_lfs_for_pack_objects(
     let urls_resp: LfsUrlsResp = resp.json().await?;
 
     let mut uploaded = 0usize;
-    for (hash, _) in uploads {
+    for (hash, size, _) in uploads {
         let hex = hash.to_hex();
         let put_url = urls_resp.urls.get(&hex).ok_or_else(|| {
             RemoteError::Protocol(format!("server omitted upload URL for BLAKE3 hash {hex}"))
         })?;
-        let bytes = fs::read(lfs_raw_path(layout, &hash))?;
-        let put_resp = http.put(put_url).body(bytes).send().await?;
+        // Stream upload directly from disk via `tokio::fs::File` + `ReaderStream` (constant RAM!)
+        let raw_path = lfs_raw_path(layout, &hash);
+        let file = tokio::fs::File::open(&raw_path).await?;
+        let stream = ReaderStream::new(file);
+        let body = reqwest::Body::wrap_stream(stream);
+        let put_resp = http
+            .put(put_url)
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .body(body)
+            .send()
+            .await?;
         let put_status = put_resp.status();
         if !put_status.is_success() {
             let msg = put_resp.text().await.unwrap_or_default();
@@ -128,7 +154,7 @@ pub async fn upload_lfs_for_pack_objects(
     Ok(uploaded)
 }
 
-/// Download a set of BLAKE3 hashes (expanding `LfsTreeNode` manifests recursively if `tree_roots` contains them)
+/// Download a set of BLAKE3 hashes (expanding `LfsTreeNode` manifests recursively if `LfsKind::Tree`)
 /// with bounded concurrency, streaming BLAKE3 verification, and explicit `410 Gone` / `"purged"` tracking.
 pub async fn download_lfs_hashes(
     http: &reqwest::Client,
@@ -138,41 +164,96 @@ pub async fn download_lfs_hashes(
     targets: &[(LfsHash, LfsKind)],
     concurrency: usize,
 ) -> Result<LfsDownloadOutcome, RemoteError> {
+    let rich: Vec<LfsDownloadTarget> = targets
+        .iter()
+        .map(|&(hash, kind)| LfsDownloadTarget {
+            hash,
+            kind,
+            subpath: None,
+        })
+        .collect();
+    download_lfs_targets_with_subpaths(http, auth_token, repo_url, layout, &rich, concurrency).await
+}
+
+/// Subpath-aware BLAKE3 LFS downloader supporting partial OME-Zarr pyramid downloads (`slide.ome.zarr/0`)
+/// and propagating purged descendant chunks back to their owning `LfsKind::Tree` root (`H-10`, `M-07`).
+pub async fn download_lfs_targets_with_subpaths(
+    http: &reqwest::Client,
+    auth_token: Option<&str>,
+    repo_url: &str,
+    layout: &RepoLayout,
+    targets: &[LfsDownloadTarget],
+    concurrency: usize,
+) -> Result<LfsDownloadOutcome, RemoteError> {
+    struct PendingTree {
+        node_hash: LfsHash,
+        root_hash: LfsHash,
+        cur_rel: String,
+        filter_prefix: String,
+    }
+
     let mut outcome = LfsDownloadOutcome::default();
     let mut pending_blobs: Vec<LfsHash> = Vec::new();
-    let mut pending_trees: Vec<LfsHash> = Vec::new();
-    let mut seen: HashSet<LfsHash> = HashSet::new();
+    let mut pending_trees: Vec<PendingTree> = Vec::new();
+    let mut seen_blobs: HashSet<LfsHash> = HashSet::new();
+    let mut seen_tree_visits: HashSet<(LfsHash, String)> = HashSet::new();
+    // Map every descendant manifest/chunk hash back to owning tree root(s) for purged tracking
+    let mut hash_to_roots: HashMap<LfsHash, Vec<LfsHash>> = HashMap::new();
 
-    for &(h, kind) in targets {
-        if !seen.insert(h) {
+    for t in targets {
+        if is_lfs_purged(layout, &t.hash) {
+            if !outcome.purged.contains(&t.hash) {
+                outcome.purged.push(t.hash);
+            }
+            if t.kind == LfsKind::Tree {
+                outcome.purged_tree_roots.insert(t.hash);
+            }
             continue;
         }
-        if is_lfs_purged(layout, &h) {
-            outcome.purged.push(h);
-            continue;
-        }
-        match kind {
+        match t.kind {
             LfsKind::Blob => {
-                if has_lfs_raw(layout, &h) {
-                    outcome.skipped_cached.push(h);
+                if !seen_blobs.insert(t.hash) {
+                    continue;
+                }
+                if has_lfs_raw(layout, &t.hash) {
+                    outcome.skipped_cached.push(t.hash);
                 } else {
-                    pending_blobs.push(h);
+                    pending_blobs.push(t.hash);
                 }
             }
             LfsKind::Tree => {
-                pending_trees.push(h);
+                let norm_sub = t
+                    .subpath
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_matches('/')
+                    .to_string();
+                if seen_tree_visits.insert((t.hash, norm_sub.clone())) {
+                    hash_to_roots.entry(t.hash).or_default().push(t.hash);
+                    pending_trees.push(PendingTree {
+                        node_hash: t.hash,
+                        root_hash: t.hash,
+                        cur_rel: String::new(),
+                        filter_prefix: norm_sub,
+                    });
+                }
             }
         }
     }
 
-    // 1. Recursively fetch any missing `LfsTreeNode` manifests & enqueue their leaf chunks
+    // 1. Recursively fetch any missing `LfsTreeNode` manifests matching optional subpath & enqueue leaf chunks
     while !pending_trees.is_empty() {
         let batch = std::mem::take(&mut pending_trees);
-        let missing_nodes: Vec<LfsHash> = batch
-            .iter()
-            .copied()
-            .filter(|h| !has_lfs_raw(layout, h) && !is_lfs_purged(layout, h))
-            .collect();
+        let mut missing_nodes: Vec<LfsHash> = Vec::new();
+        let mut seen_missing = HashSet::new();
+        for pt in &batch {
+            if !has_lfs_raw(layout, &pt.node_hash)
+                && !is_lfs_purged(layout, &pt.node_hash)
+                && seen_missing.insert(pt.node_hash)
+            {
+                missing_nodes.push(pt.node_hash);
+            }
+        }
         if !missing_nodes.is_empty() {
             fetch_raw_batch(
                 http,
@@ -186,22 +267,64 @@ pub async fn download_lfs_hashes(
             )
             .await?;
         }
-        for root in batch {
-            if is_lfs_purged(layout, &root) || !has_lfs_raw(layout, &root) {
+        for pt in batch {
+            if is_lfs_purged(layout, &pt.node_hash) {
+                outcome.purged_tree_roots.insert(pt.root_hash);
                 continue;
             }
-            let node = read_lfs_tree_node(layout, &root)?;
+            if !has_lfs_raw(layout, &pt.node_hash) {
+                continue;
+            }
+            let node = read_lfs_tree_node(layout, &pt.node_hash)?;
             for entry in node.entries.values() {
-                if !seen.insert(entry.hash) {
+                let child_rel = if pt.cur_rel.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{}/{}", pt.cur_rel, entry.name)
+                };
+                let fp = &pt.filter_prefix;
+                let matches = fp.is_empty()
+                    || child_rel == *fp
+                    || child_rel.starts_with(&format!("{fp}/"))
+                    || fp.starts_with(&format!("{child_rel}/"));
+                if !matches {
+                    continue;
+                }
+                hash_to_roots
+                    .entry(entry.hash)
+                    .or_default()
+                    .push(pt.root_hash);
+                if is_lfs_purged(layout, &entry.hash) {
+                    if !outcome.purged.contains(&entry.hash) {
+                        outcome.purged.push(entry.hash);
+                    }
+                    outcome.purged_tree_roots.insert(pt.root_hash);
                     continue;
                 }
                 match entry.kind {
-                    LfsTreeEntryKind::Dir => pending_trees.push(entry.hash),
+                    LfsTreeEntryKind::Dir => {
+                        if seen_tree_visits.insert((entry.hash, fp.clone())) {
+                            pending_trees.push(PendingTree {
+                                node_hash: entry.hash,
+                                root_hash: pt.root_hash,
+                                cur_rel: child_rel,
+                                filter_prefix: fp.clone(),
+                            });
+                        }
+                    }
                     LfsTreeEntryKind::File => {
-                        if has_lfs_raw(layout, &entry.hash) {
-                            outcome.skipped_cached.push(entry.hash);
-                        } else {
-                            pending_blobs.push(entry.hash);
+                        let leaf_ok = fp.is_empty()
+                            || child_rel == *fp
+                            || child_rel.starts_with(&format!("{fp}/"));
+                        if !leaf_ok {
+                            continue;
+                        }
+                        if seen_blobs.insert(entry.hash) {
+                            if has_lfs_raw(layout, &entry.hash) {
+                                outcome.skipped_cached.push(entry.hash);
+                            } else {
+                                pending_blobs.push(entry.hash);
+                            }
                         }
                     }
                 }
@@ -209,8 +332,9 @@ pub async fn download_lfs_hashes(
         }
     }
 
-    // 2. Fetch all missing leaf blobs in chunks of 256
-    for chunk in pending_blobs.chunks(256) {
+    // 2. Fetch all missing leaf blobs in configurable chunks (`GIT_MED_LFS_BATCH_SIZE`, default 256)
+    let chunk_sz = lfs_batch_size();
+    for chunk in pending_blobs.chunks(chunk_sz) {
         fetch_raw_batch(
             http,
             auth_token,
@@ -222,6 +346,15 @@ pub async fn download_lfs_hashes(
             &mut outcome,
         )
         .await?;
+    }
+
+    // Propagate any purged descendant chunk/manifest hashes back to their owning LfsTree root(s)
+    for purged_h in &outcome.purged {
+        if let Some(roots) = hash_to_roots.get(purged_h) {
+            for &r in roots {
+                outcome.purged_tree_roots.insert(r);
+            }
+        }
     }
 
     Ok(outcome)
@@ -310,7 +443,10 @@ async fn fetch_raw_batch(
         let http_c = http.clone();
         let layout_c = layout.clone();
         handles.push(tokio::spawn(async move {
-            let _permit = sem_c.acquire_owned().await.unwrap();
+            let _permit = sem_c
+                .acquire_owned()
+                .await
+                .map_err(|e| RemoteError::Protocol(format!("LFS semaphore closed: {e}")))?;
             download_single_verified(&http_c, &get_url, &layout_c, h, is_tree_manifest).await
         }));
     }
@@ -346,7 +482,11 @@ async fn download_single_verified(
     let resp = http.get(get_url).send().await?;
     let status = resp.status();
     if status.as_u16() == 410 {
-        let _ = record_purge_tombstone(layout, &expected, Some("remote_410_gone".to_string()));
+        let layout_c = layout.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            record_purge_tombstone(&layout_c, &expected, Some("remote_410_gone".to_string()))
+        })
+        .await;
         return Ok(SingleDownloadResult::Purged(expected));
     }
     if !status.is_success() {
@@ -356,11 +496,19 @@ async fn download_single_verified(
         });
     }
 
-    let tmp_dir = layout.lfs_tmp_dir();
-    fs::create_dir_all(&tmp_dir)?;
-    let tmp_path = tmp_dir.join(format!("{}.tmp.{}", expected.to_hex(), uuid::Uuid::new_v4().simple()));
+    let final_path = lfs_raw_path(layout, &expected);
+    let parent_dir = final_path
+        .parent()
+        .ok_or_else(|| RemoteError::Protocol("invalid LFS object path".to_string()))?
+        .to_path_buf();
+    tokio::fs::create_dir_all(&parent_dir).await?;
+    let tmp_path = parent_dir.join(format!(
+        ".{}.tmp.{}",
+        expected.to_hex(),
+        uuid::Uuid::new_v4().simple()
+    ));
 
-    let write_res = (|| async {
+    let write_res = async {
         if is_tree_manifest {
             let bytes = resp.bytes().await?;
             let computed = LfsHash::hash_lfs_tree_manifest(&bytes);
@@ -369,19 +517,21 @@ async fn download_single_verified(
                     "BLAKE3 tree manifest mismatch for {expected}: computed {computed}"
                 )));
             }
-            fs::write(&tmp_path, &bytes)?;
+            let mut file = tokio::fs::File::create(&tmp_path).await?;
+            file.write_all(&bytes).await?;
+            file.sync_all().await?;
             return Ok(());
         }
 
-        let mut file = fs::File::create(&tmp_path)?;
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
         let mut hasher = blake3::Hasher::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let c = chunk?;
             hasher.update(&c);
-            file.write_all(&c)?;
+            file.write_all(&c).await?;
         }
-        file.sync_all()?;
+        file.sync_all().await?;
         let computed = LfsHash::from_bytes(*hasher.finalize().as_bytes());
         if computed != expected {
             return Err(RemoteError::Protocol(format!(
@@ -389,19 +539,38 @@ async fn download_single_verified(
             )));
         }
         Ok(())
-    })()
+    }
     .await;
 
     if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(e);
     }
 
-    let final_path = lfs_raw_path(layout, &expected);
-    if let Some(p) = final_path.parent() {
-        fs::create_dir_all(p)?;
-    }
-    fs::rename(&tmp_path, &final_path)?;
+    // Content-addressed immutable install on same filesystem: ignore AlreadyExists races cleanly
+    let tmp_for_move = tmp_path.clone();
+    let final_for_move = final_path.clone();
+    let move_res = tokio::task::spawn_blocking(move || {
+        if final_for_move.is_file() {
+            let _ = fs::remove_file(&tmp_for_move);
+            return Ok(());
+        }
+        match fs::rename(&tmp_for_move, &final_for_move) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_for_move);
+                if final_for_move.is_file() {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| RemoteError::Protocol(format!("persist task panicked: {e}")))?;
+
+    move_res?;
     Ok(SingleDownloadResult::Downloaded(expected))
 }
 
@@ -409,12 +578,11 @@ async fn download_single_verified(
 pub fn collect_tree_lfs_targets(layout: &RepoLayout, tree: &TreeNode) -> Vec<(LfsHash, LfsKind)> {
     let mut out = Vec::new();
     for entry in tree.flatten() {
-        if entry.kind == EntryKind::LfsFile || entry.kind == EntryKind::LfsTree {
-            if let Ok(ptr) = read_lfs_pointer(layout, &entry.object_hash) {
-                if !ptr.purged {
-                    out.push((ptr.hash, ptr.kind));
-                }
-            }
+        if (entry.kind == EntryKind::LfsFile || entry.kind == EntryKind::LfsTree)
+            && let Ok(ptr) = read_lfs_pointer(layout, &entry.object_hash)
+            && !ptr.purged
+        {
+            out.push((ptr.hash, ptr.kind));
         }
     }
     out

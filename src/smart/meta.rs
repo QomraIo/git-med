@@ -3,9 +3,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::storage::RepoLayout;
 use crate::storage::object::read_object;
 use crate::storage::tree::TreeNode;
-use crate::storage::RepoLayout;
 
 /// Deep-merge `overlay` into `base` (deeper overrides shallower; nested objects merge recursively;
 /// arrays and primitives replace).

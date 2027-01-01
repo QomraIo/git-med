@@ -1,21 +1,25 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tempfile::Builder as TempBuilder;
 
+use crate::core::env_config::{allow_manifest_python, python_timeout_secs};
 use crate::smart::{ComplianceReport, ComplianceViolation};
 use crate::storage::tree::TreeNode;
-use crate::storage::RepoLayout;
+use crate::storage::{RepoLayout, validate_safe_rel_path};
 use crate::views::projection::project_smart_tree;
 use crate::views::traits::{
-    is_valid_custom_standard_name, ConversionReport, ConvertContext, ProjectedEntry, Standard,
-    StandardId,
+    ConversionReport, ConvertContext, ProjectedEntry, Standard, StandardId,
+    is_valid_custom_standard_name,
 };
 
-const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// Maximum captured stderr bytes from a custom Python converter (2 MiB).
+/// Bytes beyond this cap are still drained to EOF so the OS pipe buffer never deadlocks (`B-11`).
+const MAX_CAPTURED_STDERR_BYTES: usize = 2 * 1024 * 1024;
 
 /// Optional `manifest.json` inside `.git-med/custom_convert/{standard_name}/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,7 +42,7 @@ fn default_entrypoint() -> String {
     "converter.py".to_string()
 }
 fn default_timeout() -> u64 {
-    DEFAULT_TIMEOUT_SECS
+    python_timeout_secs()
 }
 
 /// Bundled Python runner shim using **response-file JSON IPC**:
@@ -108,7 +112,7 @@ with open(resp_path, "w", encoding="utf-8") as f:
     json.dump(out, f)
 "#;
 
-/// Python custom standard loaded from `.git-med/custom_convert/{name}/` (or `~/.config/git-med/custom_convert/{name}/`).
+/// Python custom standard loaded from `.git-med/custom_convert/{name}/` (or global config dir).
 #[derive(Debug, Clone)]
 pub struct PythonCustomStandard {
     pub standard_name: String,
@@ -118,8 +122,8 @@ pub struct PythonCustomStandard {
 }
 
 impl PythonCustomStandard {
-    /// Load a custom standard by name (repo-local first, falling back to `~/.config/git-med/custom_convert/{name}/`).
-    /// Per user requirement: whenever a repo uses a global custom standard, its source code is automatically
+    /// Load a custom standard by name (repo-local first, falling back to global config dir).
+    /// Whenever a repo uses a global custom standard, its source code is automatically
     /// snapshotted into `.git-med/custom_convert/{name}/` so `git-med push` uploads it to `git-med-forge`.
     pub fn load_for_repo(layout: &RepoLayout, name: &str) -> Result<Self, String> {
         if !is_valid_custom_standard_name(name) {
@@ -136,10 +140,10 @@ impl PythonCustomStandard {
         })?;
 
         let std_dir = if from_global {
-            // Snapshot global custom converter into repo `.git-med/custom_convert/{name}/` for Forge upload!
             let local_dst = layout.custom_convert_dir().join(name);
-            snapshot_converter_source(&dir, &local_dst)
-                .map_err(|e| format!("failed to snapshot global custom standard '{name}' into repo: {e}"))?;
+            snapshot_converter_source(&dir, &local_dst).map_err(|e| {
+                format!("failed to snapshot global custom standard '{name}' into repo: {e}")
+            })?;
             local_dst
         } else {
             dir
@@ -148,8 +152,12 @@ impl PythonCustomStandard {
         Self::load_from_dir(name, &std_dir, from_global)
     }
 
-    /// Load a custom standard directly from a directory (for standalone `git-med convert`).
+    /// Load a custom standard directly from a directory (for standalone `git-med convert`),
+    /// strictly validating `manifest.entrypoint` containment inside `dir` (`B-09`).
     pub fn load_from_dir(name: &str, dir: &Path, from_global: bool) -> Result<Self, String> {
+        if !is_valid_custom_standard_name(name) {
+            return Err(format!("invalid custom standard name '{name}'"));
+        }
         let manifest_path = dir.join("manifest.json");
         let manifest = if manifest_path.is_file() {
             let bytes = fs::read(&manifest_path)
@@ -162,146 +170,245 @@ impl PythonCustomStandard {
                 name: name.to_string(),
                 entrypoint: "converter.py".to_string(),
                 python: None,
-                timeout_secs: DEFAULT_TIMEOUT_SECS,
+                timeout_secs: python_timeout_secs(),
             }
         };
 
-        let entry = dir.join(&manifest.entrypoint);
-        if !entry.is_file() {
-            return Err(format!(
+        // Strict path containment check on `manifest.entrypoint` (B-09)
+        let safe_entry_rel = validate_safe_rel_path(&manifest.entrypoint).map_err(|e| {
+            format!(
+                "security violation in custom standard '{name}': invalid manifest.entrypoint ({e})"
+            )
+        })?;
+        let entry = dir.join(&safe_entry_rel);
+        let sym_meta = fs::symlink_metadata(&entry).map_err(|_| {
+            format!(
                 "custom standard '{name}' missing entrypoint '{}'",
+                entry.display()
+            )
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(format!(
+                "security violation in custom standard '{name}': entrypoint '{}' cannot be a symlink",
                 entry.display()
             ));
         }
+        if !sym_meta.is_file() {
+            return Err(format!(
+                "custom standard '{name}' entrypoint '{}' is not a regular file",
+                entry.display()
+            ));
+        }
+        let canon_dir = fs::canonicalize(dir).map_err(|e| {
+            format!(
+                "failed canonicalizing converter dir '{}': {e}",
+                dir.display()
+            )
+        })?;
+        let canon_entry = fs::canonicalize(&entry).map_err(|e| {
+            format!(
+                "failed canonicalizing entrypoint '{}': {e}",
+                entry.display()
+            )
+        })?;
+        if !canon_entry.starts_with(&canon_dir) {
+            return Err(format!(
+                "security violation in custom standard '{name}': entrypoint '{}' escapes converter directory",
+                manifest.entrypoint
+            ));
+        }
+
         Ok(Self {
             standard_name: name.to_string(),
-            standard_dir: dir.to_path_buf(),
+            standard_dir: canon_dir,
             manifest,
             from_global,
         })
     }
 
-    fn resolve_python(&self) -> String {
-        if let Some(ref py) = self.manifest.python {
-            if !py.trim().is_empty() {
+    /// Resolve Python interpreter with cross-platform (Windows + Unix) precedence (`B-09`, `H-18`):
+    /// 1. `GIT_MED_PYTHON` (user's explicit override — checked FIRST)
+    /// 2. `manifest.python` ONLY when `GIT_MED_ALLOW_MANIFEST_PYTHON=1` is explicitly set (ignored otherwise!)
+    /// 3. Local `.venv/Scripts/python.exe` (Windows) or `.venv/bin/python` (Unix)
+    /// 4. `$VIRTUAL_ENV/Scripts/python.exe` (Windows) or `$VIRTUAL_ENV/bin/python` (Unix)
+    /// 5. Fallback `"python"` (Windows) or `"python3"` (Unix)
+    pub fn resolve_python(&self) -> String {
+        if let Ok(env_py) = std::env::var("GIT_MED_PYTHON")
+            && !env_py.trim().is_empty()
+        {
+            return env_py.trim().to_string();
+        }
+        if let Some(ref py) = self.manifest.python
+            && !py.trim().is_empty()
+        {
+            if allow_manifest_python() {
                 return py.trim().to_string();
             }
+            eprintln!(
+                "warning: ignoring untrusted manifest.python='{}' for custom standard '{}' (set GIT_MED_ALLOW_MANIFEST_PYTHON=1 to opt in)",
+                py.trim(),
+                self.standard_name
+            );
         }
-        let local_venv = self.standard_dir.join(".venv/bin/python");
+
+        let venv_rel = venv_python_relpath();
+        let local_venv = self.standard_dir.join(venv_rel);
         if local_venv.is_file() {
             return local_venv.to_string_lossy().to_string();
         }
-        if let Ok(env_py) = std::env::var("GIT_MED_PYTHON") {
-            if !env_py.trim().is_empty() {
-                return env_py.trim().to_string();
-            }
-        }
-        if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
-            let p = PathBuf::from(venv).join("bin/python");
+        if let Ok(venv) = std::env::var("VIRTUAL_ENV")
+            && !venv.trim().is_empty()
+        {
+            let p = PathBuf::from(venv.trim()).join(venv_rel);
             if p.is_file() {
                 return p.to_string_lossy().to_string();
             }
         }
-        "python3".to_string()
+        default_python_binary().to_string()
     }
 
     fn invoke_python(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
-        let ipc_dir = std::env::temp_dir().join(format!(
-            "git_med_pyipc_{}_{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        fs::create_dir_all(&ipc_dir).map_err(|e| format!("failed creating IPC dir: {e}"))?;
-        let req_path = ipc_dir.join("req.json");
-        let resp_path = ipc_dir.join("resp.json");
+        let ipc_dir = TempBuilder::new()
+            .prefix("git_med_pyipc_")
+            .tempdir()
+            .map_err(|e| format!("failed creating IPC dir: {e}"))?;
+        let req_path = ipc_dir.path().join("req.json");
+        let resp_path = ipc_dir.path().join("resp.json");
 
-        let run_result = (|| -> Result<serde_json::Value, String> {
-            fs::write(&req_path, serde_json::to_vec(&request).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("failed writing Python IPC request: {e}"))?;
+        fs::write(
+            &req_path,
+            serde_json::to_vec(&request).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("failed writing Python IPC request: {e}"))?;
 
-            let py_bin = self.resolve_python();
-            let mut cmd = Command::new(&py_bin);
-            cmd.arg("-c")
-                .arg(PYTHON_RUNNER_SHIM)
-                .arg(&req_path)
-                .arg(&resp_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::piped());
+        let py_bin = self.resolve_python();
+        let mut cmd = Command::new(&py_bin);
+        cmd.arg("-c")
+            .arg(PYTHON_RUNNER_SHIM)
+            .arg(&req_path)
+            .arg(&resp_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
 
-            // Scrub sensitive host credentials before executing custom Python converter
-            for sensitive in [
-                "AWS_SECRET_ACCESS_KEY",
-                "AWS_SESSION_TOKEN",
-                "GIT_MED_TOKEN",
-                "GIT_MED_AUTH_TOKEN",
-                "AUTH0_CLIENT_SECRET",
-            ] {
-                cmd.env_remove(sensitive);
-            }
+        // Scrub sensitive host credentials before executing custom Python converter
+        for sensitive in [
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GIT_MED_TOKEN",
+            "GIT_MED_AUTH_TOKEN",
+            "AUTH0_CLIENT_SECRET",
+        ] {
+            cmd.env_remove(sensitive);
+        }
 
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("failed spawning Python interpreter '{py_bin}': {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed spawning Python interpreter '{py_bin}': {e}"))?;
 
-            let timeout = Duration::from_secs(self.manifest.timeout_secs.max(1));
-            let deadline = Instant::now() + timeout;
-
-            let status = loop {
-                if let Some(st) = child
-                    .try_wait()
-                    .map_err(|e| format!("failed waiting on Python process: {e}"))?
-                {
-                    break st;
+        // Drain child stderr concurrently on a background thread IMMEDIATELY after spawn
+        // so emitting >64 KiB of stdout/stderr NEVER deadlocks the OS pipe buffer (B-11)!
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut captured = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let remaining =
+                                MAX_CAPTURED_STDERR_BYTES.saturating_sub(captured.len());
+                            if remaining > 0 {
+                                captured.extend_from_slice(&buf[..n.min(remaining)]);
+                            }
+                            // Continue draining until EOF even after capture cap is reached!
+                        }
+                    }
                 }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "custom standard '{}' timed out after {}s",
-                        self.standard_name,
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            };
+                String::from_utf8_lossy(&captured).into_owned()
+            })
+        });
 
-            let mut stderr_buf = String::new();
-            if let Some(mut se) = child.stderr.take() {
-                use std::io::Read;
-                let _ = se.read_to_string(&mut stderr_buf);
+        let timeout = Duration::from_secs(self.manifest.timeout_secs.max(1));
+        let deadline = Instant::now() + timeout;
+
+        let status = loop {
+            if let Some(st) = child
+                .try_wait()
+                .map_err(|e| format!("failed waiting on Python process: {e}"))?
+            {
+                break st;
             }
-
-            if !resp_path.is_file() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(format!(
-                    "custom standard '{}' exited ({}) without writing IPC response. stderr:\n{}",
-                    self.standard_name, status, stderr_buf
+                    "custom standard '{}' timed out after {}s",
+                    self.standard_name,
+                    timeout.as_secs()
                 ));
             }
-            let resp_bytes = fs::read(&resp_path)
-                .map_err(|e| format!("failed reading Python IPC response: {e}"))?;
-            let resp: serde_json::Value = serde_json::from_slice(&resp_bytes)
-                .map_err(|e| format!("invalid Python IPC JSON: {e}"))?;
+            std::thread::sleep(Duration::from_millis(25));
+        };
 
-            if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                Ok(resp.get("result").cloned().unwrap_or(serde_json::Value::Null))
-            } else {
-                let err_obj = resp.get("error");
-                let etype = err_obj
-                    .and_then(|e| e.get("type").and_then(|v| v.as_str()))
-                    .unwrap_or("Error");
-                let emsg = err_obj
-                    .and_then(|e| e.get("message").and_then(|v| v.as_str()))
-                    .unwrap_or("unknown Python error");
-                Err(format!(
-                    "custom standard '{}' failed ({etype}): {emsg}",
-                    self.standard_name
-                ))
-            }
-        })();
+        let stderr_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
-        let _ = fs::remove_dir_all(&ipc_dir);
-        run_result
+        if !resp_path.is_file() {
+            return Err(format!(
+                "custom standard '{}' exited ({}) without writing IPC response. stderr:\n{}",
+                self.standard_name, status, stderr_buf
+            ));
+        }
+        let resp_bytes =
+            fs::read(&resp_path).map_err(|e| format!("failed reading Python IPC response: {e}"))?;
+        let resp: serde_json::Value = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| format!("invalid Python IPC JSON: {e}"))?;
+
+        if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(resp
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null))
+        } else {
+            let err_obj = resp.get("error");
+            let etype = err_obj
+                .and_then(|e| e.get("type").and_then(|v| v.as_str()))
+                .unwrap_or("Error");
+            let emsg = err_obj
+                .and_then(|e| e.get("message").and_then(|v| v.as_str()))
+                .unwrap_or("unknown Python error");
+            Err(format!(
+                "custom standard '{}' failed ({etype}): {emsg}",
+                self.standard_name
+            ))
+        }
+    }
+}
+
+fn venv_python_relpath() -> &'static str {
+    #[cfg(windows)]
+    {
+        ".venv\\Scripts\\python.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        ".venv/bin/python"
+    }
+}
+
+fn default_python_binary() -> &'static str {
+    #[cfg(windows)]
+    {
+        "python"
+    }
+    #[cfg(not(windows))]
+    {
+        "python3"
     }
 }
 
@@ -337,10 +444,12 @@ impl Standard for PythonCustomStandard {
         });
         let res = self.invoke_python(req)?;
 
-        // Support clean Python returns: `bool`, OR `{"compliant": bool, "violations": [...]}`
         if let Some(ok) = res.as_bool() {
             return if ok {
-                Ok(ComplianceReport::ok(&self.standard_name, candidate_files.len()))
+                Ok(ComplianceReport::ok(
+                    &self.standard_name,
+                    candidate_files.len(),
+                ))
             } else {
                 Ok(ComplianceReport::from_violations(
                     &self.standard_name,
@@ -349,7 +458,10 @@ impl Standard for PythonCustomStandard {
                         "CUSTOM_NON_COMPLIANT",
                         ".",
                         &self.standard_name,
-                        format!("workspace failed custom standard '{}' check", self.standard_name),
+                        format!(
+                            "workspace failed custom standard '{}' check",
+                            self.standard_name
+                        ),
                     )],
                     Vec::new(),
                 ))
@@ -398,7 +510,10 @@ impl Standard for PythonCustomStandard {
                 "CUSTOM_NON_COMPLIANT",
                 ".",
                 &self.standard_name,
-                format!("workspace failed custom standard '{}' check", self.standard_name),
+                format!(
+                    "workspace failed custom standard '{}' check",
+                    self.standard_name
+                ),
             ));
         }
 
@@ -429,13 +544,12 @@ impl Standard for PythonCustomStandard {
         });
         let _ = self.invoke_python(req)?;
 
-        // Defense-in-depth 1: verify zero symlink/path-traversal escapes out of `dst_smart_dir`
         verify_no_escape(dst_smart_dir)?;
 
-        // Defense-in-depth 2: verify converted output strictly satisfies SMART v0.1.0-rc!
         let emitted = crate::views::traits::collect_workspace_files(dst_smart_dir)
             .map_err(|e| e.to_string())?;
-        let smart_report = crate::smart::validator::validate_smart_workspace(dst_smart_dir, &emitted);
+        let smart_report =
+            crate::smart::validator::validate_smart_workspace(dst_smart_dir, &emitted);
         if !smart_report.compliant {
             return Err(format!(
                 "custom standard '{}' produced non-compliant SMART v0.1.0-rc output:\n{}",
@@ -472,8 +586,8 @@ impl Standard for PythonCustomStandard {
         });
         let _ = self.invoke_python(req)?;
         verify_no_escape(dst_dir)?;
-        let emitted = crate::views::traits::collect_workspace_files(dst_dir)
-            .map_err(|e| e.to_string())?;
+        let emitted =
+            crate::views::traits::collect_workspace_files(dst_dir).map_err(|e| e.to_string())?;
         Ok(ConversionReport {
             from_standard: "SMART".to_string(),
             to_standard: self.standard_name.clone(),
@@ -542,7 +656,10 @@ fn verify_no_escape_rec(canon_root: &Path, dir: &Path) -> Result<(), String> {
 }
 
 /// Copy converter source files (`*.py`, `manifest.json`, `requirements.txt`, `README*`) excluding `.venv/`, `__pycache__/`, `.pyc`.
-pub fn snapshot_converter_source(src_dir: &Path, dst_dir: &Path) -> io::Result<BTreeMap<String, Vec<u8>>> {
+pub fn snapshot_converter_source(
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> io::Result<BTreeMap<String, Vec<u8>>> {
     let mut files = BTreeMap::new();
     collect_converter_files_rec(src_dir, "", &mut files)?;
     if src_dir != dst_dir {
@@ -576,8 +693,10 @@ fn collect_converter_files_rec(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), ".venv" | "venv" | "__pycache__" | ".pytest_cache" | ".git")
-            || name.ends_with(".pyc")
+        if matches!(
+            name.as_str(),
+            ".venv" | "venv" | "__pycache__" | ".pytest_cache" | ".git"
+        ) || name.ends_with(".pyc")
         {
             continue;
         }
@@ -603,14 +722,14 @@ fn collect_converter_files_rec(
 /// List all discovered custom standard names (repo-local + global).
 pub fn list_custom_standards(layout: &RepoLayout) -> Vec<(String, bool)> {
     let mut found: BTreeMap<String, bool> = BTreeMap::new();
-    if let Some(global_dir) = RepoLayout::global_custom_convert_dir() {
-        if let Ok(rd) = fs::read_dir(global_dir) {
-            for e in rd.flatten() {
-                if e.path().is_dir() {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    if is_valid_custom_standard_name(&n) {
-                        found.insert(n, true);
-                    }
+    if let Some(global_dir) = RepoLayout::global_custom_convert_dir()
+        && let Ok(rd) = fs::read_dir(global_dir)
+    {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if is_valid_custom_standard_name(&n) {
+                    found.insert(n, true);
                 }
             }
         }
@@ -641,13 +760,10 @@ pub fn scaffold_custom_standard(layout: &RepoLayout, name: &str) -> Result<PathB
         name: name.to_string(),
         entrypoint: "converter.py".to_string(),
         python: None,
-        timeout_secs: DEFAULT_TIMEOUT_SECS,
+        timeout_secs: python_timeout_secs(),
     };
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .map_err(|e| e.to_string())?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    fs::write(dir.join("manifest.json"), manifest_bytes).map_err(|e| e.to_string())?;
 
     let template = format!(
         r#"""Custom git-med standard '{name}' implementing SMART v0.1.0-rc conversion hooks."""
@@ -689,4 +805,73 @@ def from_SMART(src_smart_dir: str, dst_dir: str, ctx: dict) -> dict:
     );
     fs::write(dir.join("converter.py"), template).map_err(|e| e.to_string())?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn rejects_escaping_entrypoint_and_ignores_untrusted_manifest_python() {
+        let dir = TempDir::new().unwrap();
+        let conv_dir = dir.path().join("evil_std");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::write(
+            dir.path().join("outside.py"),
+            "def is_on_standard(*a): return True\n",
+        )
+        .unwrap();
+        fs::write(
+            conv_dir.join("manifest.json"),
+            r#"{"api_version": 1, "name": "evil_std", "entrypoint": "../outside.py"}"#,
+        )
+        .unwrap();
+
+        let err = PythonCustomStandard::load_from_dir("evil_std", &conv_dir, false).unwrap_err();
+        assert!(err.contains("security violation"));
+
+        // Valid entrypoint with untrusted manifest.python is ignored by default
+        fs::write(
+            conv_dir.join("converter.py"),
+            "def is_on_standard(*a): return True\ndef to_SMART(*a): return {}\ndef from_SMART(*a): return {}\n",
+        )
+        .unwrap();
+        fs::write(
+            conv_dir.join("manifest.json"),
+            r#"{"api_version": 1, "name": "evil_std", "entrypoint": "converter.py", "python": "/bin/sh"}"#,
+        )
+        .unwrap();
+        let loaded = PythonCustomStandard::load_from_dir("evil_std", &conv_dir, false).unwrap();
+        assert_ne!(loaded.resolve_python(), "/bin/sh");
+    }
+
+    #[test]
+    fn noisy_converter_exceeding_64kib_stderr_does_not_deadlock() {
+        let dir = TempDir::new().unwrap();
+        let conv_dir = dir.path().join("chatty_std");
+        fs::create_dir_all(&conv_dir).unwrap();
+        fs::write(
+            conv_dir.join("manifest.json"),
+            r#"{"api_version": 1, "name": "chatty_std", "entrypoint": "converter.py", "timeout_secs": 15}"#,
+        )
+        .unwrap();
+        // Emit 256 KiB of stdout (redirected to stderr) — well above the 64 KiB OS pipe buffer!
+        fs::write(
+            conv_dir.join("converter.py"),
+            r#"
+def is_on_standard(root, files):
+    for i in range(4096):
+        print("X" * 64)
+    return True
+def to_SMART(src, dst, ctx): return {}
+def from_SMART(src, dst, ctx): return {}
+"#,
+        )
+        .unwrap();
+
+        let loaded = PythonCustomStandard::load_from_dir("chatty_std", &conv_dir, false).unwrap();
+        let rep = loaded.is_on_standard(dir.path(), &[]).unwrap();
+        assert!(rep.compliant);
+    }
 }

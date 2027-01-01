@@ -6,9 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::smart::ComplianceReport;
-use crate::storage::hash::{LfsHash, ObjectHash};
-use crate::storage::tree::{EntryKind, TreeNode};
 use crate::storage::RepoLayout;
+use crate::storage::hash::{LfsHash, ObjectHash};
+use crate::storage::object::atomic_write_replace;
+use crate::storage::tree::{EntryKind, TreeNode};
 
 /// Built-in internal medical imaging standards supported by the full 4x4 conversion matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -21,12 +22,7 @@ pub enum InternalStandard {
 }
 
 impl InternalStandard {
-    pub const ALL: [InternalStandard; 4] = [
-        Self::Smart,
-        Self::Dicom,
-        Self::Bids,
-        Self::Brats,
-    ];
+    pub const ALL: [InternalStandard; 4] = [Self::Smart, Self::Dicom, Self::Bids, Self::Brats];
 
     pub fn canonical_name(self) -> &'static str {
         match self {
@@ -136,6 +132,11 @@ impl<'a> ConvertContext<'a> {
             allow_missing_lfs: layout.is_partial_lfs(),
         }
     }
+
+    pub fn with_deid_salt(mut self, salt: Option<&'a [u8]>) -> Self {
+        self.deid_salt = salt;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -200,12 +201,8 @@ impl ViewMap {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(p) = path.parent() {
-            fs::create_dir_all(p)?;
-        }
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        fs::write(path, bytes)
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        atomic_write_replace(path, &bytes)
     }
 
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
@@ -241,6 +238,7 @@ pub trait Standard: Send + Sync {
     ) -> Result<ConversionReport, String>;
 
     /// Convert a SMART v0.1.0-rc directory into THIS standard's working-tree layout.
+    #[allow(clippy::wrong_self_convention)]
     fn from_smart(
         &self,
         src_smart_dir: &Path,
@@ -300,12 +298,12 @@ pub trait InternalViewStandard: Standard {
 /// Utility: recursively list all files under `root`, ignoring `.git-med/`, `.git/`, and dotfiles like `.DS_Store`.
 pub fn collect_workspace_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    collect_rec(root, root, &mut out)?;
+    collect_rec(root, &mut out)?;
     out.sort();
     Ok(out)
 }
 
-fn collect_rec(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn collect_rec(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
@@ -317,11 +315,10 @@ fn collect_rec(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()
         }
         let path = entry.path();
         if path.is_dir() {
-            // Treat atomic `*.zarr` / `*.ome.zarr` as single leaf items
             if crate::storage::lfs_tree::is_atomic_lfs_dir_name(&name) {
                 out.push(path);
             } else {
-                collect_rec(root, &path, out)?;
+                collect_rec(&path, out)?;
             }
         } else if path.is_file() {
             out.push(path);

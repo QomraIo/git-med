@@ -1,18 +1,18 @@
 mod common;
 
-use std::fs;
 use common::{
-    make_synthetic_nifti, oblique_ras_affine, write_acme_custom_python_standard, TestTempDir,
+    TestTempDir, make_synthetic_nifti, oblique_ras_affine, write_acme_custom_python_standard,
 };
+use std::fs;
 
-use git_med::codecs::nifti::NiftiVersion;
-use git_med::core::add::{add_in, AddError};
-use git_med::core::commit::commit_in;
 use common::init_repo_in;
+use git_med::codecs::nifti::NiftiVersion;
+use git_med::core::add::{AddError, add_in};
+use git_med::core::commit::commit_in;
 use git_med::core::view::{convert_dirs, switch_view_in};
 use git_med::storage::RepoLayout;
 use git_med::views::custom_python::{
-    collect_converter_bundle, scaffold_custom_standard, PythonCustomStandard,
+    PythonCustomStandard, collect_converter_bundle, scaffold_custom_standard,
 };
 
 #[test]
@@ -25,7 +25,13 @@ fn local_custom_python_standard_add_commit_view_switch_and_gate() {
     write_acme_custom_python_standard(&layout.custom_convert_dir().join("acme_cohort"));
 
     // 1. Non-compliant workspace (missing `acme_manifest.json`) -> staging gate fails cleanly
-    let vol = make_synthetic_nifti(NiftiVersion::Nifti1, [6, 6, 4], oblique_ras_affine(), 1.0, 0.0);
+    let vol = make_synthetic_nifti(
+        NiftiVersion::Nifti1,
+        [6, 6, 4],
+        oblique_ras_affine(),
+        1.0,
+        0.0,
+    );
     vol.write_nii_gz(&tmp.join("case_alpha.nii.gz"), Some(NiftiVersion::Nifti1))
         .unwrap();
     let err = add_in(&tmp.path, &[]).unwrap_err();
@@ -116,9 +122,12 @@ def from_SMART(src, dst, ctx): pass
     let src = TestTempDir::new("py_bad_src");
     fs::write(src.join("x.bin"), b"data").unwrap();
     let dst = TestTempDir::new("py_bad_dst");
-    let err = convert_dirs("broken_std", "SMART", &src.path, &dst.path, Some(&tmp.path))
-        .unwrap_err();
-    assert!(err.contains("non-compliant SMART"), "unexpected error: {err}");
+    let err =
+        convert_dirs("broken_std", "SMART", &src.path, &dst.path, Some(&tmp.path)).unwrap_err();
+    assert!(
+        err.contains("non-compliant SMART"),
+        "unexpected error: {err}"
+    );
 
     // 2. Scaffold helper produces runnable template with all 3 hooks
     let scaffolded = scaffold_custom_standard(&layout, "my_lab_v1").unwrap();

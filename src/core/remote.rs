@@ -1,9 +1,11 @@
 use std::fs;
 use std::path::Path;
 
-use crate::storage::RepoLayout;
+use crate::core::env_config::{DEFAULT_BASE_URL, default_base_url};
+use crate::storage::object::atomic_write_replace;
+use crate::storage::{RepoLayout, validate_repo_component};
 
-pub const DEFAULT_REMOTE_SERVER: &str = "http://localhost:8080";
+pub const DEFAULT_REMOTE_SERVER: &str = DEFAULT_BASE_URL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
@@ -14,13 +16,10 @@ pub struct RemoteEntry {
 
 fn validate_remote_name(name: &str) -> Result<(), String> {
     let clean = name.trim();
-    if clean.is_empty() || clean == "." || clean == ".." {
-        return Err(format!("invalid remote name '{name}'"));
-    }
-    if clean.contains(char::is_whitespace)
-        || clean.contains('/')
-        || clean.contains('\\')
-        || clean.chars().any(|c| matches!(c, ':' | '?' | '*' | '[' | '~' | '^' | '@' | '{'))
+    validate_repo_component(clean).map_err(|_| format!("invalid remote name '{name}'"))?;
+    if clean
+        .chars()
+        .any(|c| matches!(c, ':' | '?' | '*' | '[' | '~' | '^' | '@' | '{'))
     {
         return Err(format!("invalid remote name '{name}'"));
     }
@@ -65,15 +64,15 @@ pub fn parse_remotes_from_ini(content: &str) -> Vec<RemoteEntry> {
             }
             continue;
         }
-        if cur_name.is_some() {
-            if let Some((k, v)) = t.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().trim_matches('"').to_string();
-                if key == "url" {
-                    cur_url = Some(val);
-                } else if key == "fetch" {
-                    cur_fetch = Some(val);
-                }
+        if cur_name.is_some()
+            && let Some((k, v)) = t.split_once('=')
+        {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_matches('"').to_string();
+            if key == "url" {
+                cur_url = Some(val);
+            } else if key == "fetch" {
+                cur_fetch = Some(val);
             }
         }
     }
@@ -94,7 +93,9 @@ pub fn list_remotes_in(repo_root: &Path) -> Result<Vec<RemoteEntry>, String> {
 }
 
 pub fn get_remote_in(repo_root: &Path, name: &str) -> Result<Option<RemoteEntry>, String> {
-    Ok(list_remotes_in(repo_root)?.into_iter().find(|r| r.name == name))
+    Ok(list_remotes_in(repo_root)?
+        .into_iter()
+        .find(|r| r.name == name))
 }
 
 pub fn remote_add_in(repo_root: &Path, name: &str, url: &str) -> Result<(), String> {
@@ -122,7 +123,8 @@ pub fn remote_add_in(repo_root: &Path, name: &str, url: &str) -> Result<(), Stri
         clean_url,
         name.trim()
     ));
-    fs::write(layout.config_path(), content).map_err(|e| e.to_string())?;
+    let cfg_path = layout.config_path();
+    atomic_write_replace(&cfg_path, content.as_bytes()).map_err(|e| e.to_string())?;
     fs::create_dir_all(layout.refs_remotes_dir().join(name.trim())).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -164,7 +166,7 @@ pub fn parse_remote_create_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(extract_server_origin)
-        .unwrap_or_else(|| DEFAULT_REMOTE_SERVER.to_string());
+        .unwrap_or_else(default_base_url);
     Ok((origin, clean.to_string()))
 }
 
@@ -236,7 +238,9 @@ pub fn remote_cli(args: &[String]) {
                 }
             }
             let Some(t) = target else {
-                eprintln!("Usage: git-med remote create <url_or_name> [--server <url>] [--view <view>] [--description <text>]");
+                eprintln!(
+                    "Usage: git-med remote create <url_or_name> [--server <url>] [--view <view>] [--description <text>]"
+                );
                 std::process::exit(1);
             };
             let (origin, repo_name) = match parse_remote_create_target(&t, server.as_deref()) {
@@ -254,7 +258,10 @@ pub fn remote_cli(args: &[String]) {
                 view.as_deref(),
             )) {
                 Ok(res) => {
-                    println!("Created remote repository '{}' at {}", res.full_spec, origin);
+                    println!(
+                        "Created remote repository '{}' at {}",
+                        res.full_spec, origin
+                    );
                     println!("Remote URL: {}{}", origin, res.clone_url);
                 }
                 Err(e) => {

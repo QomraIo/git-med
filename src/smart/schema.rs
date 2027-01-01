@@ -62,9 +62,8 @@ pub fn is_valid_segment(s: &str) -> bool {
     if s.is_empty() || s == "." || s == ".." {
         return false;
     }
-    s.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
-    })
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 /// `short_id := [A-Za-z0-9_-]+` (for `segmentation_keys_<short_id>.json`).
@@ -72,6 +71,21 @@ pub fn is_valid_short_id(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validate canonical SMART provenance format `"repo_spec@branch#commit"`.
+pub fn is_valid_provenance(p: &str) -> bool {
+    let trimmed = p.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((repo_spec, rest)) = trimmed.split_once('@') else {
+        return false;
+    };
+    let Some((branch, commit)) = rest.split_once('#') else {
+        return false;
+    };
+    !repo_spec.is_empty() && !branch.is_empty() && !commit.is_empty()
 }
 
 /// Strict lowercase UUIDv4 check (`[0-9a-f]`, version 4, RFC 4122 variant).
@@ -100,7 +114,6 @@ pub fn subject_label_to_uuid_v4(label: &str) -> String {
     if is_lowercase_uuid_v4(&lower) {
         return lower;
     }
-    // Reversible 32-hex BIDS bridge: `sub-<32hex>` -> `8-4-4-4-12`
     if lower.len() == 32 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
         let hyphenated = format!(
             "{}-{}-{}-{}-{}",
@@ -114,7 +127,6 @@ pub fn subject_label_to_uuid_v4(label: &str) -> String {
             return hyphenated;
         }
     }
-    // Deterministic UUIDv4-formatted digest from label so repeated imports of the same subject yield the same UUIDv4
     let digest = crate::storage::hash::ObjectHash::hash_raw(
         format!("git-med:subject-uuid-v4:{trimmed}").as_bytes(),
     );
@@ -178,12 +190,12 @@ pub fn classify_segmentation_task_file(filename: &str) -> Option<SegKeyFileKind>
                     short_id: id.to_string(),
                 });
             }
-        } else if let Some(id) = rest.strip_suffix(".json") {
-            if is_valid_short_id(id) {
-                return Some(SegKeyFileKind::Scoped {
-                    short_id: id.to_string(),
-                });
-            }
+        } else if let Some(id) = rest.strip_suffix(".json")
+            && is_valid_short_id(id)
+        {
+            return Some(SegKeyFileKind::Scoped {
+                short_id: id.to_string(),
+            });
         }
     }
     None

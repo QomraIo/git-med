@@ -3,11 +3,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::codecs::affine::{
-    cross3, dicom_to_nifti_ras_affine, dot3, normalize3, ExtractedDicomGeometry,
+    ExtractedDicomGeometry, cross3, dicom_to_nifti_ras_affine, dot3, normalize3,
 };
-use crate::codecs::dicom::{write_dicom_slice, DicomSliceWriteParams, ParsedDicomSlice};
+use crate::codecs::dicom::{DicomSliceWriteParams, ParsedDicomSlice, write_dicom_slice};
 use crate::codecs::nifti::{NiftiDType, NiftiVersion, NiftiVolume};
-use crate::smart::uid::{derive_dicom_uid, resolve_sop_instance_uid, DicomUidProvenance};
+use crate::smart::uid::{DicomUidProvenance, derive_dicom_uid, resolve_sop_instance_uid};
 use crate::storage::hash::{LfsHash, ObjectHash};
 
 /// Output of stacking a DICOM series into a 3D/4D NIfTI volume + lossless metadata sidecar.
@@ -25,10 +25,11 @@ pub struct StackedSeries {
 
 /// Stack 1+ DICOM slices belonging to the same series into a geometrically exact 3D NIfTI volume.
 ///
-/// Per user specification:
-/// - **DICOM uploads convert to NIfTI-1 if dimensions fit `i16::MAX` (32767), else NIfTI-2.**
+/// - Converts to NIfTI-1 if dimensions fit `i16::MAX` (32767), else NIfTI-2.
 /// - Preserves exact `qform`/`sform` RAS+ affine, `scl_slope`/`scl_inter`, and all lossless DICOM tags
 ///   plus ordered per-slice `SOPInstanceUID`s for exact clinical PACS round-trip.
+/// - When per-slice `RescaleSlope` / `RescaleIntercept` vary across slices (e.g. PET / dynamic MR),
+///   normalizes voxels to `f32` physical units (`scl_slope = 1.0`, `scl_inter = 0.0`).
 pub fn dicom_series_to_nifti(mut slices: Vec<ParsedDicomSlice>) -> Result<StackedSeries, String> {
     if slices.is_empty() {
         return Err("cannot stack empty DICOM series".to_string());
@@ -82,22 +83,94 @@ pub fn dicom_series_to_nifti(mut slices: Vec<ParsedDicomSlice>) -> Result<Stacke
             .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
     });
 
-    // Determine total Z slices (supporting single multi-frame DICOM or N single-frame slices)
-    let total_z: usize = slices.iter().map(|s| s.num_frames).sum();
+    // Determine total Z slices with overflow protection
+    let total_z: usize = slices
+        .iter()
+        .try_fold(0usize, |acc, s| acc.checked_add(s.num_frames))
+        .ok_or_else(|| "DICOM total slice count overflow".to_string())?;
     let nx = first_cols;
     let ny = first_rows;
     let bpv = first_dtype.bytes_per_voxel();
-    let frame_bytes = nx * ny * bpv;
+    let frame_voxels = nx
+        .checked_mul(ny)
+        .ok_or_else(|| "DICOM frame voxel count overflow".to_string())?;
+    let frame_bytes = frame_voxels
+        .checked_mul(bpv)
+        .ok_or_else(|| "DICOM frame byte size overflow".to_string())?;
 
-    // Pack into NIfTI Fortran order `(X=col, Y=row, Z=slice)` where voxel(x, y, z) is at `(z*ny + y)*nx + x`
-    // Note: DICOM row-major slice has pixel(row=y, col=x) at `y*nx + x` — identical layout per slice!
-    let mut data_le = Vec::with_capacity(frame_bytes * total_z);
-    for s in &slices {
-        data_le.extend_from_slice(&s.pixel_bytes_le[..frame_bytes * s.num_frames]);
-    }
+    let s0_slope = slices[0].rescale_slope;
+    let s0_inter = slices[0].rescale_intercept;
+    let varying_rescale = slices.iter().any(|s| {
+        (s.rescale_slope - s0_slope).abs() > 1e-6 || (s.rescale_intercept - s0_inter).abs() > 1e-6
+    });
+
+    let (vol_dtype, data_le, vol_slope, vol_inter) = if varying_rescale {
+        // Normalize per-slice varying rescale slope/intercept into f32 physical units
+        let total_voxels = frame_voxels
+            .checked_mul(total_z)
+            .ok_or_else(|| "DICOM volume voxel count overflow".to_string())?;
+        let total_f32_bytes = total_voxels
+            .checked_mul(4)
+            .ok_or_else(|| "DICOM f32 volume byte size overflow".to_string())?;
+        let mut out_f32 = Vec::with_capacity(total_f32_bytes);
+        for s in &slices {
+            let needed = frame_bytes
+                .checked_mul(s.num_frames)
+                .ok_or_else(|| "DICOM slice byte length overflow".to_string())?;
+            if s.pixel_bytes_le.len() < needed {
+                return Err(format!(
+                    "DICOM slice '{}' pixel buffer too short ({} < {})",
+                    s.sop_instance_uid,
+                    s.pixel_bytes_le.len(),
+                    needed
+                ));
+            }
+            let slope = if s.rescale_slope.is_finite() && s.rescale_slope != 0.0 {
+                s.rescale_slope
+            } else {
+                1.0
+            };
+            let inter = if s.rescale_intercept.is_finite() {
+                s.rescale_intercept
+            } else {
+                0.0
+            };
+            for chunk in s.pixel_bytes_le[..needed].chunks_exact(bpv) {
+                let raw = decode_slice_scalar_le(first_dtype, chunk);
+                let phys = (raw * slope + inter) as f32;
+                out_f32.extend_from_slice(&phys.to_le_bytes());
+            }
+        }
+        (NiftiDType::F32, out_f32, 1.0, 0.0)
+    } else {
+        // Uniform scaling: pack bit-exact integer voxels in NIfTI Fortran order
+        let total_bytes = frame_bytes
+            .checked_mul(total_z)
+            .ok_or_else(|| "DICOM stacked volume byte size overflow".to_string())?;
+        let mut out_le = Vec::with_capacity(total_bytes);
+        for s in &slices {
+            let needed = frame_bytes
+                .checked_mul(s.num_frames)
+                .ok_or_else(|| "DICOM slice byte length overflow".to_string())?;
+            if s.pixel_bytes_le.len() < needed {
+                return Err(format!(
+                    "DICOM slice '{}' pixel buffer too short ({} < {})",
+                    s.sop_instance_uid,
+                    s.pixel_bytes_le.len(),
+                    needed
+                ));
+            }
+            out_le.extend_from_slice(&s.pixel_bytes_le[..needed]);
+        }
+        (first_dtype, out_le, s0_slope, s0_inter)
+    };
 
     let first_ipp = slices[0].image_position_patient;
-    let last_ipp = (slices.len() > 1).then(|| slices.last().unwrap().image_position_patient);
+    let last_ipp = if slices.len() > 1 {
+        slices.last().map(|s| s.image_position_patient)
+    } else {
+        None
+    };
     let fallback_dz = slices[0]
         .spacing_between_slices
         .unwrap_or(slices[0].slice_thickness);
@@ -111,7 +184,7 @@ pub fn dicom_series_to_nifti(mut slices: Vec<ParsedDicomSlice>) -> Result<Stacke
         fallback_dz,
     );
 
-    // User's locked NIfTI version rule: DICOM uploads -> NIfTI-1 if dims fit i16::MAX, else NIfTI-2
+    // Locked NIfTI version rule: DICOM uploads -> NIfTI-1 if dims fit i16::MAX, else NIfTI-2
     let dims = vec![nx, ny, total_z];
     let version = if dims.iter().all(|&d| d <= i16::MAX as usize) {
         NiftiVersion::Nifti1
@@ -119,9 +192,9 @@ pub fn dicom_series_to_nifti(mut slices: Vec<ParsedDicomSlice>) -> Result<Stacke
         NiftiVersion::Nifti2
     };
 
-    let mut volume = NiftiVolume::new(version, dims, pixdim_xyz, first_dtype, affine, data_le);
-    volume.scl_slope = slices[0].rescale_slope;
-    volume.scl_inter = slices[0].rescale_intercept;
+    let mut volume = NiftiVolume::new(version, dims, pixdim_xyz, vol_dtype, affine, data_le);
+    volume.scl_slope = vol_slope;
+    volume.scl_inter = vol_inter;
 
     // Compute canonical deterministic `.nii.gz` BLAKE3 hash for clinical SOP UID provenance
     let nii_gz_bytes = volume
@@ -141,20 +214,21 @@ pub fn dicom_series_to_nifti(mut slices: Vec<ParsedDicomSlice>) -> Result<Stacke
 
     let mut sidecar_meta = slices[0].tags_json.clone();
     // Add BIDS-standard seconds alongside DICOM ms for lossless cross-view conversion
-    if let Some(tr_ms) = sidecar_meta.get("RepetitionTimeMs").and_then(|v| v.as_f64()) {
-        if let Some(n) = serde_json::Number::from_f64(tr_ms / 1000.0) {
-            sidecar_meta.insert("RepetitionTime".to_string(), JsonValue::Number(n));
-        }
+    if let Some(tr_ms) = sidecar_meta
+        .get("RepetitionTimeMs")
+        .and_then(|v| v.as_f64())
+        && let Some(n) = serde_json::Number::from_f64(tr_ms / 1000.0)
+    {
+        sidecar_meta.insert("RepetitionTime".to_string(), JsonValue::Number(n));
     }
-    if let Some(te_ms) = sidecar_meta.get("EchoTimeMs").and_then(|v| v.as_f64()) {
-        if let Some(n) = serde_json::Number::from_f64(te_ms / 1000.0) {
-            sidecar_meta.insert("EchoTime".to_string(), JsonValue::Number(n));
-        }
+    if let Some(te_ms) = sidecar_meta.get("EchoTimeMs").and_then(|v| v.as_f64())
+        && let Some(n) = serde_json::Number::from_f64(te_ms / 1000.0)
+    {
+        sidecar_meta.insert("EchoTime".to_string(), JsonValue::Number(n));
     }
-    sidecar_meta.insert(
-        "dicom_uid_provenance".to_string(),
-        serde_json::to_value(&uid_provenance).unwrap(),
-    );
+    let prov_val = serde_json::to_value(&uid_provenance)
+        .map_err(|e| format!("failed to serialize DICOM UID provenance: {e}"))?;
+    sidecar_meta.insert("dicom_uid_provenance".to_string(), prov_val);
 
     Ok(StackedSeries {
         volume,
@@ -166,6 +240,28 @@ pub fn dicom_series_to_nifti(mut slices: Vec<ParsedDicomSlice>) -> Result<Stacke
         modality: slices[0].modality.clone(),
         series_description: slices[0].series_description.clone(),
     })
+}
+
+#[inline]
+fn decode_slice_scalar_le(dtype: NiftiDType, chunk: &[u8]) -> f64 {
+    match dtype {
+        NiftiDType::U8 => chunk[0] as f64,
+        NiftiDType::I8 => (chunk[0] as i8) as f64,
+        NiftiDType::I16 => i16::from_le_bytes([chunk[0], chunk[1]]) as f64,
+        NiftiDType::U16 => u16::from_le_bytes([chunk[0], chunk[1]]) as f64,
+        NiftiDType::I32 => i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64,
+        NiftiDType::U32 => u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64,
+        NiftiDType::I64 => i64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) as f64,
+        NiftiDType::U64 => u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) as f64,
+        NiftiDType::F32 => f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64,
+        NiftiDType::F64 => f64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]),
+    }
 }
 
 /// Unstack a NIfTI-1/NIfTI-2 `.nii.gz` volume into a standards-compliant 3D DICOM Part 10 series,
@@ -188,8 +284,29 @@ pub fn nifti_to_dicom_series(
     let nx = *vol.dims.first().unwrap_or(&1);
     let ny = *vol.dims.get(1).unwrap_or(&1);
     let nz = *vol.dims.get(2).unwrap_or(&1);
-    let n_extra: usize = vol.dims.iter().skip(3).copied().product::<usize>().max(1);
-    let total_slices = nz * n_extra;
+    let rows_u16 = u16::try_from(ny).map_err(|_| {
+        format!(
+            "NIfTI height {ny} exceeds DICOM Rows u16::MAX ({})",
+            u16::MAX
+        )
+    })?;
+    let cols_u16 = u16::try_from(nx).map_err(|_| {
+        format!(
+            "NIfTI width {nx} exceeds DICOM Columns u16::MAX ({})",
+            u16::MAX
+        )
+    })?;
+    let n_extra: usize = vol
+        .dims
+        .iter()
+        .skip(3)
+        .copied()
+        .try_fold(1usize, |acc, d| acc.checked_mul(d))
+        .ok_or_else(|| "NIfTI higher-dimension extent overflow".to_string())?
+        .max(1);
+    let total_slices = nz
+        .checked_mul(n_extra)
+        .ok_or_else(|| "DICOM total slice count overflow".to_string())?;
 
     let geom = ExtractedDicomGeometry::from_nifti_ras(&vol.affine);
     let provenance: Option<DicomUidProvenance> = effective_meta
@@ -202,8 +319,8 @@ pub fn nifti_to_dicom_series(
     let modality = effective_meta
         .and_then(|m| m.get("Modality").and_then(|v| v.as_str()))
         .unwrap_or("MR");
-    let series_desc = effective_meta
-        .and_then(|m| m.get("SeriesDescription").and_then(|v| v.as_str()));
+    let series_desc =
+        effective_meta.and_then(|m| m.get("SeriesDescription").and_then(|v| v.as_str()));
     let sop_class_uid = effective_meta
         .and_then(|m| m.get("SOPClassUID").and_then(|v| v.as_str()))
         .unwrap_or(match modality {
@@ -222,10 +339,22 @@ pub fn nifti_to_dicom_series(
                     .map(String::from)
             })
             .unwrap_or_else(|| {
-                derive_dicom_uid(effective_commit, canonical_smart_path, "study", None, deid_salt)
+                derive_dicom_uid(
+                    effective_commit,
+                    canonical_smart_path,
+                    "study",
+                    None,
+                    deid_salt,
+                )
             })
     } else {
-        derive_dicom_uid(effective_commit, canonical_smart_path, "study", None, deid_salt)
+        derive_dicom_uid(
+            effective_commit,
+            canonical_smart_path,
+            "study",
+            None,
+            deid_salt,
+        )
     };
 
     let series_uid = if deid_salt.is_none() {
@@ -238,10 +367,22 @@ pub fn nifti_to_dicom_series(
                     .map(String::from)
             })
             .unwrap_or_else(|| {
-                derive_dicom_uid(effective_commit, canonical_smart_path, "series", None, deid_salt)
+                derive_dicom_uid(
+                    effective_commit,
+                    canonical_smart_path,
+                    "series",
+                    None,
+                    deid_salt,
+                )
             })
     } else {
-        derive_dicom_uid(effective_commit, canonical_smart_path, "series", None, deid_salt)
+        derive_dicom_uid(
+            effective_commit,
+            canonical_smart_path,
+            "series",
+            None,
+            deid_salt,
+        )
     };
 
     let for_uid = if deid_salt.is_none() {
@@ -254,10 +395,22 @@ pub fn nifti_to_dicom_series(
                     .map(String::from)
             })
             .unwrap_or_else(|| {
-                derive_dicom_uid(effective_commit, canonical_smart_path, "for", None, deid_salt)
+                derive_dicom_uid(
+                    effective_commit,
+                    canonical_smart_path,
+                    "for",
+                    None,
+                    deid_salt,
+                )
             })
     } else {
-        derive_dicom_uid(effective_commit, canonical_smart_path, "for", None, deid_salt)
+        derive_dicom_uid(
+            effective_commit,
+            canonical_smart_path,
+            "for",
+            None,
+            deid_salt,
+        )
     };
 
     // Prepare pixel storage: native integer types pass through bit-exact!
@@ -271,7 +424,21 @@ pub fn nifti_to_dicom_series(
     };
 
     let bpv = out_dtype.bytes_per_voxel();
-    let slice_len = nx * ny * bpv;
+    let slice_len = nx
+        .checked_mul(ny)
+        .and_then(|v| v.checked_mul(bpv))
+        .ok_or_else(|| "DICOM slice buffer size overflow".to_string())?;
+    let required_bytes = slice_len
+        .checked_mul(total_slices)
+        .ok_or_else(|| "DICOM total pixel byte size overflow".to_string())?;
+    if out_bytes.len() < required_bytes {
+        return Err(format!(
+            "NIfTI pixel buffer too short for DICOM export ({} < {})",
+            out_bytes.len(),
+            required_bytes
+        ));
+    }
+
     std::fs::create_dir_all(dst_series_dir)
         .map_err(|e| format!("failed to create DICOM series dir: {e}"))?;
 
@@ -287,7 +454,8 @@ pub fn nifti_to_dicom_series(
             slice_idx,
             deid_salt,
         );
-        let slice_bytes = &out_bytes[slice_idx * slice_len..(slice_idx + 1) * slice_len];
+        let start = slice_idx * slice_len;
+        let slice_bytes = &out_bytes[start..start + slice_len];
         let fname = format!("slice_{:04}.dcm", slice_idx + 1);
         let out_file = dst_series_dir.join(&fname);
 
@@ -303,8 +471,8 @@ pub fn nifti_to_dicom_series(
                 modality,
                 series_description: series_desc,
                 instance_number: (slice_idx + 1) as i32,
-                rows: ny as u16,
-                cols: nx as u16,
+                rows: rows_u16,
+                cols: cols_u16,
                 dtype: out_dtype,
                 rescale_slope: out_slope,
                 rescale_intercept: out_inter,
@@ -330,8 +498,12 @@ fn quantize_to_i16_with_rescale(vol: &NiftiVolume) -> (NiftiDType, Vec<u8>, f64,
     let mut vmax = f64::NEG_INFINITY;
     for &v in &vals {
         if v.is_finite() {
-            if v < vmin { vmin = v; }
-            if v > vmax { vmax = v; }
+            if v < vmin {
+                vmin = v;
+            }
+            if v > vmax {
+                vmax = v;
+            }
         }
     }
     if !vmin.is_finite() || !vmax.is_finite() || (vmax - vmin).abs() < 1e-12 {

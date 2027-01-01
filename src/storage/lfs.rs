@@ -2,9 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use tempfile::{Builder as TempBuilder, NamedTempFile};
 
 use crate::storage::hash::{LfsHash, ObjectHash};
-use crate::storage::object::{atomic_write_bytes, read_object, write_object};
+use crate::storage::object::{
+    atomic_write_immutable, atomic_write_replace, read_object, write_object,
+};
 use crate::storage::{ObjectType, RepoLayout};
 
 /// Default LFS tracking patterns for SMART v0.1.0-rc repositories.
@@ -41,12 +45,20 @@ impl LfsKind {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "blob" | "file" => Some(Self::Blob),
             "tree" | "directory" | "dir" => Some(Self::Tree),
             _ => None,
         }
+    }
+}
+
+impl FromStr for LfsKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("invalid LFS kind '{s}'"))
     }
 }
 
@@ -137,8 +149,8 @@ impl LfsPointer {
             } else if let Some(v) = trimmed.strip_prefix("Remote Path ") {
                 remote_path = v.trim().to_string();
             } else if let Some(v) = trimmed.strip_prefix("Kind ") {
-                kind = LfsKind::from_str(v)
-                    .ok_or_else(|| format!("invalid LFS pointer Kind '{}'", v))?;
+                kind =
+                    LfsKind::parse(v).ok_or_else(|| format!("invalid LFS pointer Kind '{}'", v))?;
             } else if let Some(v) = trimmed.strip_prefix("Size ") {
                 size = v
                     .trim()
@@ -199,7 +211,10 @@ pub fn is_lfs_purged(layout: &RepoLayout, hash: &LfsHash) -> bool {
     purge_tombstone_path(layout, hash).is_file()
 }
 
-pub fn read_purge_tombstone(layout: &RepoLayout, hash: &LfsHash) -> io::Result<Option<PurgeTombstone>> {
+pub fn read_purge_tombstone(
+    layout: &RepoLayout,
+    hash: &LfsHash,
+) -> io::Result<Option<PurgeTombstone>> {
     let p = purge_tombstone_path(layout, hash);
     if !p.is_file() {
         return Ok(None);
@@ -210,7 +225,8 @@ pub fn read_purge_tombstone(layout: &RepoLayout, hash: &LfsHash) -> io::Result<O
     Ok(Some(t))
 }
 
-/// Record a purge tombstone locally and remove the raw BLAKE3 payload from local disk if present.
+/// Record a purge tombstone locally (atomically replacing any prior tombstone) and remove the raw
+/// BLAKE3 payload from local disk if present.
 pub fn record_purge_tombstone(
     layout: &RepoLayout,
     hash: &LfsHash,
@@ -219,17 +235,16 @@ pub fn record_purge_tombstone(
     fs::create_dir_all(layout.purged_dir())?;
     let raw = lfs_raw_path(layout, hash);
     if raw.is_file() {
-        let _ = fs::remove_file(&raw);
+        fs::remove_file(&raw)?;
     }
     let tombstone = PurgeTombstone {
         hash: *hash,
         purged_at: chrono::Utc::now().to_rfc3339(),
         reason,
     };
-    let bytes = serde_json::to_vec_pretty(&tombstone)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let bytes = serde_json::to_vec_pretty(&tombstone).map_err(io::Error::other)?;
     let dst = purge_tombstone_path(layout, hash);
-    atomic_write_bytes(&layout.purged_dir(), &dst, &bytes)?;
+    atomic_write_replace(&dst, &bytes)?;
     Ok(tombstone)
 }
 
@@ -257,16 +272,16 @@ pub fn write_lfs_raw_bytes(
     expected: Option<LfsHash>,
 ) -> io::Result<LfsHash> {
     let computed = LfsHash::hash_bytes(bytes);
-    if let Some(exp) = expected {
-        if computed != exp {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "BLAKE3 integrity mismatch for LFS object: expected {}, computed {}",
-                    exp, computed
-                ),
-            ));
-        }
+    if let Some(exp) = expected
+        && computed != exp
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BLAKE3 integrity mismatch for LFS object: expected {}, computed {}",
+                exp, computed
+            ),
+        ));
     }
     if is_lfs_purged(layout, &computed) {
         return Err(io::Error::new(
@@ -278,13 +293,16 @@ pub fn write_lfs_raw_bytes(
     if dst.is_file() {
         return Ok(computed);
     }
-    let parent = dst.parent().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "invalid path"))?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid path"))?;
     fs::create_dir_all(parent)?;
-    atomic_write_bytes(parent, &dst, bytes)?;
+    atomic_write_immutable(parent, &dst, bytes)?;
     Ok(computed)
 }
 
-/// Stream a disk file into `.git-med/lfs/objects/` while computing BLAKE3 (constant RAM).
+/// Stream a disk file into `.git-med/lfs/objects/` while computing BLAKE3 (constant RAM)
+/// with RAII temp cleanup and cross-platform immutable persistence.
 pub fn store_lfs_raw_file(layout: &RepoLayout, src_path: &Path) -> io::Result<(LfsHash, u64)> {
     let meta = fs::metadata(src_path)?;
     let size = meta.len();
@@ -299,44 +317,39 @@ pub fn store_lfs_raw_file(layout: &RepoLayout, src_path: &Path) -> io::Result<(L
     if dst.is_file() {
         return Ok((hash, size));
     }
-    let parent = dst.parent().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "invalid path"))?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid path"))?;
     fs::create_dir_all(parent)?;
 
-    let tmp_path = parent.join(format!(".tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4().simple()));
-    let copy_res = (|| -> io::Result<()> {
-        let mut reader = BufReader::with_capacity(128 * 1024, File::open(src_path)?);
-        let mut writer = File::create(&tmp_path)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = [0u8; 128 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            writer.write_all(&buf[..n])?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    let mut reader = BufReader::with_capacity(128 * 1024, File::open(src_path)?);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        writer.sync_all()?;
-        let verified = LfsHash::from_bytes(*hasher.finalize().as_bytes());
-        if verified != hash {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("file changed while hashing: expected {}, got {}", hash, verified),
-            ));
-        }
-        Ok(())
-    })();
-    if let Err(e) = copy_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])?;
     }
-    if let Err(e) = fs::rename(&tmp_path, &dst) {
-        let _ = fs::remove_file(&tmp_path);
-        if !dst.is_file() {
-            return Err(e);
-        }
+    tmp.as_file().sync_all()?;
+    let verified = LfsHash::from_bytes(*hasher.finalize().as_bytes());
+    if verified != hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file changed while hashing: expected {}, got {}",
+                hash, verified
+            ),
+        ));
     }
-    Ok((hash, size))
+    match tmp.persist_noclobber(&dst) {
+        Ok(_) => Ok((hash, size)),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok((hash, size)),
+        Err(e) => Err(e.error),
+    }
 }
 
 /// Read raw LFS bytes from disk and verify its BLAKE3 hash.
@@ -362,7 +375,9 @@ pub fn read_lfs_raw_bytes(layout: &RepoLayout, hash: &LfsHash) -> io::Result<Vec
     Ok(bytes)
 }
 
-/// Materialize a verified raw LFS file into `dst_path` (verifying BLAKE3 while streaming).
+/// Materialize a verified raw LFS file into `dst_path` (verifying BLAKE3 while streaming),
+/// using a dot-prefixed temp file in the parent directory (preserving compound extensions like
+/// `foo.nii.gz` -> `.foo.nii.gz.tmp.XXXXXX`) and cross-platform atomic replacement.
 pub fn materialize_lfs_file(
     layout: &RepoLayout,
     hash: &LfsHash,
@@ -375,38 +390,43 @@ pub fn materialize_lfs_file(
         ));
     }
     let src = lfs_raw_path(layout, hash);
-    if let Some(parent) = dst_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let fname = dst_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lfs");
+    let prefix = format!(".{fname}.tmp.");
+    let mut tmp = TempBuilder::new().prefix(&prefix).tempfile_in(parent)?;
+
     let mut reader = BufReader::with_capacity(128 * 1024, File::open(&src)?);
-    let tmp_path = dst_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
-    let res = (|| -> io::Result<()> {
-        let mut writer = File::create(&tmp_path)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = [0u8; 128 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            writer.write_all(&buf[..n])?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 128 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        writer.sync_all()?;
-        let computed = LfsHash::from_bytes(*hasher.finalize().as_bytes());
-        if computed != *hash {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("BLAKE3 verification failed for LFS object {}: computed {}", hash, computed),
-            ));
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])?;
     }
-    fs::rename(&tmp_path, dst_path)
+    tmp.as_file().sync_all()?;
+    let computed = LfsHash::from_bytes(*hasher.finalize().as_bytes());
+    if computed != *hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "BLAKE3 verification failed for LFS object {}: computed {}",
+                hash, computed
+            ),
+        ));
+    }
+    tmp.persist(dst_path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Write a single-file LFS pointer object into `.git-med/objects/` (SHA-256) and raw payload into `.git-med/lfs/objects/` (BLAKE3).
@@ -458,7 +478,9 @@ pub fn is_lfs_tracked(path: &Path, patterns: &[String]) -> bool {
         return false;
     }
     let rel = path.to_string_lossy();
-    patterns.iter().any(|p| glob_match(p, name) || glob_match(p, &rel))
+    patterns
+        .iter()
+        .any(|p| glob_match(p, name) || glob_match(p, &rel))
 }
 
 /// Minimal deterministic glob matcher (`*` and `?`) with zero regex overhead.
@@ -501,12 +523,20 @@ pub fn link_or_copy_lfs_raw(
     if dst.is_file() || !src.is_file() {
         return Ok(false);
     }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid destination LFS path"))?;
+    fs::create_dir_all(parent)?;
     if fs::hard_link(&src, &dst).is_ok() {
         return Ok(true);
     }
-    fs::copy(&src, &dst)?;
-    Ok(true)
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    let mut reader = File::open(&src)?;
+    io::copy(&mut reader, &mut tmp)?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(&dst) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error),
+    }
 }

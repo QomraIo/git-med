@@ -1,11 +1,13 @@
 mod common;
 
+use common::{
+    TestTempDir, populate_bids_workspace, populate_brats_workspace, populate_smart_workspace,
+};
 use std::fs;
 use std::path::Path;
-use common::{populate_bids_workspace, populate_brats_workspace, populate_smart_workspace, TestTempDir};
 
-use git_med::core::add::{add_in, AddError};
 use common::init_repo_in;
+use git_med::core::add::{AddError, add_in};
 
 fn list_all_files_sorted(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -45,15 +47,25 @@ fn smart_add_gate_is_100_percent_atomic_on_violation() {
     match err {
         AddError::NonCompliant(rep) => {
             assert!(!rep.compliant);
-            assert!(rep.violations.iter().any(|v| v.code == "SMART_UNCOMPRESSED_NIFTI"));
+            assert!(
+                rep.violations
+                    .iter()
+                    .any(|v| v.code == "SMART_UNCOMPRESSED_NIFTI")
+            );
         }
         other => panic!("expected NonCompliant, got {other:?}"),
     }
 
     // Prove ZERO objects written, ZERO LFS written, index bit-for-bit untouched, lock cleaned up
     assert_eq!(fs::read(tmp.join(".git-med/index")).unwrap(), index_before);
-    assert_eq!(list_all_files_sorted(&tmp.join(".git-med/objects")), objs_before);
-    assert_eq!(list_all_files_sorted(&tmp.join(".git-med/lfs/objects")), lfs_before);
+    assert_eq!(
+        list_all_files_sorted(&tmp.join(".git-med/objects")),
+        objs_before
+    );
+    assert_eq!(
+        list_all_files_sorted(&tmp.join(".git-med/lfs/objects")),
+        lfs_before
+    );
     assert!(!tmp.join(".git-med/index.lock").exists());
 
     // Fixing the violation makes `add` succeed immediately
@@ -70,7 +82,10 @@ fn bids_brats_dicom_add_gates_reject_non_compliant_and_write_zero_objects() {
     populate_bids_workspace(&tmp_bids.path);
     fs::remove_file(tmp_bids.join("dataset_description.json")).unwrap();
     let idx_b = fs::read(tmp_bids.join(".git-med/index")).unwrap();
-    assert!(matches!(add_in(&tmp_bids.path, &[]), Err(AddError::NonCompliant(_))));
+    assert!(matches!(
+        add_in(&tmp_bids.path, &[]),
+        Err(AddError::NonCompliant(_))
+    ));
     assert_eq!(fs::read(tmp_bids.join(".git-med/index")).unwrap(), idx_b);
     assert!(list_all_files_sorted(&tmp_bids.join(".git-med/objects")).is_empty());
 
@@ -83,13 +98,23 @@ fn bids_brats_dicom_add_gates_reject_non_compliant_and_write_zero_objects() {
         b"bad",
     )
     .unwrap();
-    assert!(matches!(add_in(&tmp_brats.path, &[]), Err(AddError::NonCompliant(_))));
+    assert!(matches!(
+        add_in(&tmp_brats.path, &[]),
+        Err(AddError::NonCompliant(_))
+    ));
     assert!(list_all_files_sorted(&tmp_brats.join(".git-med/objects")).is_empty());
 
     // 3. DICOM non-DICM file
     let tmp_dcm = TestTempDir::new("gate_dicom");
     init_repo_in(&tmp_dcm.path, "DICOM").unwrap();
-    fs::write(tmp_dcm.join("corrupt.dcm"), b"not a valid DICOM Part 10 file").unwrap();
-    assert!(matches!(add_in(&tmp_dcm.path, &[]), Err(AddError::NonCompliant(_))));
+    fs::write(
+        tmp_dcm.join("corrupt.dcm"),
+        b"not a valid DICOM Part 10 file",
+    )
+    .unwrap();
+    assert!(matches!(
+        add_in(&tmp_dcm.path, &[]),
+        Err(AddError::NonCompliant(_))
+    ));
     assert!(list_all_files_sorted(&tmp_dcm.join(".git-med/objects")).is_empty());
 }

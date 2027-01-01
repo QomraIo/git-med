@@ -54,7 +54,7 @@ pub fn clone_cli(args: &[String]) {
                 i += 2;
             }
             s if s.starts_with("--depth=") => {
-                let raw = s.strip_prefix("--depth=").unwrap();
+                let raw = s.strip_prefix("--depth=").unwrap_or("");
                 match raw.parse::<usize>() {
                     Ok(d) if d > 0 => depth = Some(d),
                     _ => {
@@ -91,7 +91,11 @@ pub fn clone_cli(args: &[String]) {
                 url,
                 dir_name,
                 res.objects_unpacked,
-                if without_lfs { "skipped (--without-lfs)" } else { "downloaded" }
+                if without_lfs {
+                    "skipped (--without-lfs)"
+                } else {
+                    "downloaded"
+                }
             );
         }
         Err(e) => {

@@ -1,7 +1,9 @@
 use std::env;
 use std::path::Path;
 
-use git_med::core::{add, auth, branch, clone, commit, download, init, merge, mix, pull, push, remote, view};
+use git_med::core::{
+    add, auth, branch, clone, commit, download, init, merge, mix, pull, push, remote, view,
+};
 use git_med::storage::RepoLayout;
 use git_med::views::resolve_standard_for_repo;
 use git_med::views::traits::collect_workspace_files;
@@ -16,8 +18,8 @@ fn print_help() {
            status\n  \
            log [limit]\n  \
            branch [name]\n  \
-           view [SMART|DICOM|BIDS|BraTS|<custom>]\n  \
-           convert --from <std> --to <std> <src_dir> <dst_dir>\n  \
+           view [SMART|DICOM|BIDS|BraTS|<custom>] [--deid-salt <str>]\n  \
+           convert --from <std> --to <std> [--deid-salt <str>] <src_dir> <dst_dir>\n  \
            validate\n  \
            merge <branch> [--left|--right]\n  \
            mix <repo::branch>... [--left|--right] [-m <msg>]\n  \
@@ -34,6 +36,7 @@ fn print_help() {
 }
 
 fn main() {
+    git_med::core::env_config::load_dotenv();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_help();
@@ -67,7 +70,9 @@ fn main() {
         "validate" => {
             let root = Path::new(".");
             let layout = RepoLayout::worktree(root);
-            let view_name = layout.read_view_name().unwrap_or_else(|_| "SMART".to_string());
+            let view_name = layout
+                .read_view_name()
+                .unwrap_or_else(|_| "SMART".to_string());
             let std_res = resolve_standard_for_repo(&layout, &view_name);
             let files_res = collect_workspace_files(root).map_err(|e| e.to_string());
             match (std_res, files_res) {

@@ -1,3 +1,7 @@
+//! SMART v0.1.0-rc specification engine: path schema, hierarchical metadata inheritance,
+//! cross-level relations, `+1D` segmentation & PL0 composite algebra, validation, DICOM UIDs,
+//! and multi-source mixing/harmonization.
+
 pub mod meta;
 pub mod mix;
 pub mod pl0;

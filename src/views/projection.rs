@@ -1,14 +1,14 @@
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::smart::meta::{read_json_from_tree, resolve_effective_meta_in_tree};
 use crate::smart::schema::{is_nifti_gz, parse_payload_coordinates};
+use crate::storage::RepoLayout;
 use crate::storage::lfs::{is_lfs_purged, read_lfs_pointer};
 use crate::storage::tree::{EntryKind, TreeNode};
-use crate::storage::RepoLayout;
 use crate::views::bids::{derive_bids_filename, is_bids_label};
 use crate::views::brats::{derive_brats_filename, read_brats_convention};
-use crate::views::dicom::sanitize_slug;
+use crate::views::dicom::{disambiguate_series_dir, sanitize_slug};
 use crate::views::traits::{InternalStandard, ProjectedEntry};
 
 /// Shared metadata-only tree projector used by BOTH `git-med download` and `git-med-forge`
@@ -47,10 +47,10 @@ fn inspect_leaf_flags(
 
     if provenance.is_none() && entry.kind != EntryKind::Meta {
         let sidecar = format!("{}.meta.json", entry.path);
-        if let Ok(Some(Value::Object(m))) = read_json_from_tree(layout, smart_tree, &sidecar) {
-            if let Some(o) = m.get("origin").and_then(|v| v.as_str()) {
-                provenance = Some(o.to_string());
-            }
+        if let Ok(Some(Value::Object(m))) = read_json_from_tree(layout, smart_tree, &sidecar)
+            && let Some(o) = m.get("origin").and_then(|v| v.as_str())
+        {
+            provenance = Some(o.to_string());
         }
     }
 
@@ -84,6 +84,8 @@ pub fn project_dicom_tree(
     smart_tree: &TreeNode,
 ) -> Result<Vec<ProjectedEntry>, String> {
     let mut out = Vec::new();
+    let mut used_series_dirs: HashSet<(String, String, String)> = HashSet::new();
+
     for e in smart_tree.flatten() {
         if e.kind == EntryKind::Meta || e.kind == EntryKind::LfsTree {
             continue;
@@ -105,20 +107,26 @@ pub fn project_dicom_tree(
             .filter(|s| !s.is_empty())
             .or_else(|| coords.subject.clone())
             .unwrap_or_else(|| "global".to_string());
-        let study_dir = coords.study.clone().unwrap_or_else(|| "study_001".to_string());
-        let series_base = coords
-            .series
+        let study_dir = coords
+            .study
             .clone()
-            .unwrap_or_else(|| fname.strip_suffix(".nii.gz").unwrap_or(fname).to_string());
-        let series_dir = if coords.task == "data" && coords.source == "raw" {
+            .unwrap_or_else(|| "study_001".to_string());
+        let inst_stem = sanitize_slug(fname.strip_suffix(".nii.gz").unwrap_or(fname));
+        let series_base = coords.series.clone().unwrap_or_else(|| inst_stem.clone());
+        let base_series_dir = if coords.task == "data" && coords.source == "raw" {
             series_base
         } else {
             format!("{}_{}_{}", coords.task, coords.source, series_base)
         };
+        let series_dir = disambiguate_series_dir(
+            &mut used_series_dirs,
+            &subject_dir,
+            &study_dir,
+            &base_series_dir,
+            &inst_stem,
+        );
 
         let (purged, provenance) = inspect_leaf_flags(layout, smart_tree, &e);
-        // Represent the projected DICOM series cleanly as `<subject>/<study>/<series>/slice_0001.dcm`
-        // (and match any slice prefix under `<subject>/<study>/<series>/` during `git-med download`)
         let slice_count = eff_meta
             .and_then(|m| m.get("dicom_uid_provenance"))
             .and_then(|p| p.get("original_sop_instance_uids"))
@@ -149,20 +157,19 @@ pub fn project_bids_tree(
     let mut out = Vec::new();
     let mut used: BTreeSet<String> = BTreeSet::new();
 
-    // Project root `smart.json` as `dataset_description.json`
-    if let Some(node) = smart_tree.get_path("smart.json") {
-        if let Some(oh) = node.object_hash {
-            out.push(ProjectedEntry {
-                view_path: "dataset_description.json".to_string(),
-                smart_path: "smart.json".to_string(),
-                kind: EntryKind::Meta,
-                object_hash: oh,
-                lfs_hash: None,
-                byte_size: node.byte_size,
-                purged: false,
-                provenance: None,
-            });
-        }
+    if let Some(node) = smart_tree.get_path("smart.json")
+        && let Some(oh) = node.object_hash
+    {
+        out.push(ProjectedEntry {
+            view_path: "dataset_description.json".to_string(),
+            smart_path: "smart.json".to_string(),
+            kind: EntryKind::Meta,
+            object_hash: oh,
+            lfs_hash: None,
+            byte_size: node.byte_size,
+            purged: false,
+            provenance: None,
+        });
     }
 
     for e in smart_tree.flatten() {
@@ -195,8 +202,15 @@ pub fn project_bids_tree(
         } else {
             coords.study.as_deref().map(|s| {
                 let stripped = s.strip_prefix("ses-").unwrap_or(s);
-                let clean: String = stripped.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-                if clean.is_empty() { "01".to_string() } else { clean }
+                let clean: String = stripped
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if clean.is_empty() {
+                    "01".to_string()
+                } else {
+                    clean
+                }
             })
         };
 
@@ -216,7 +230,9 @@ pub fn project_bids_tree(
         let prefix = if coords.task == "segmentation" || coords.task != "data" {
             let pipeline = sanitize_slug(&coords.source);
             match ses_label {
-                Some(ref ses) => format!("derivatives/{pipeline}/{sub_folder}/ses-{ses}/{datatype}"),
+                Some(ref ses) => {
+                    format!("derivatives/{pipeline}/{sub_folder}/ses-{ses}/{datatype}")
+                }
                 None => format!("derivatives/{pipeline}/{sub_folder}/{datatype}"),
             }
         } else {
@@ -283,7 +299,10 @@ pub fn project_brats_tree(
             .unwrap_or(false);
 
         let dir_prefix = if has_study_dir {
-            format!("{subj_dir}/{}", coords.study.as_deref().unwrap_or("study_001"))
+            format!(
+                "{subj_dir}/{}",
+                coords.study.as_deref().unwrap_or("study_001")
+            )
         } else {
             subj_dir.clone()
         };

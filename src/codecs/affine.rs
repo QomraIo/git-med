@@ -1,4 +1,4 @@
-/// Exact `f64` 4x4 spatial affine math for NIfTI `qform`/`sform` and DICOM LPS <-> NIfTI RAS+ conversion.
+//! Exact `f64` 4x4 spatial affine math for NIfTI `qform`/`sform` and DICOM LPS <-> NIfTI RAS+ conversion.
 
 pub type Mat4 = [[f64; 4]; 4];
 pub type Vec3 = [f64; 3];
@@ -51,9 +51,10 @@ pub fn mat4_mul_point(m: &Mat4, p: Vec3) -> Vec3 {
 /// This transformation is its own inverse.
 pub fn flip_lps_ras(m: &Mat4) -> Mat4 {
     let mut out = *m;
-    for j in 0..4 {
-        out[0][j] = -out[0][j];
-        out[1][j] = -out[1][j];
+    for row in &mut out[..2] {
+        for cell in row.iter_mut() {
+            *cell = -*cell;
+        }
     }
     out
 }
@@ -78,8 +79,16 @@ pub fn dicom_to_nifti_ras_affine(
     let n = normalize3(cross3(r, c));
 
     // DICOM PixelSpacing is [row_spacing, col_spacing]
-    let delta_r = if pixel_spacing[0] > 0.0 { pixel_spacing[0] } else { 1.0 };
-    let delta_c = if pixel_spacing[1] > 0.0 { pixel_spacing[1] } else { 1.0 };
+    let delta_r = if pixel_spacing[0] > 0.0 {
+        pixel_spacing[0]
+    } else {
+        1.0
+    };
+    let delta_c = if pixel_spacing[1] > 0.0 {
+        pixel_spacing[1]
+    } else {
+        1.0
+    };
 
     let slice_step = if num_slices > 1 {
         if let Some(last) = last_ipp {
@@ -92,15 +101,27 @@ pub fn dicom_to_nifti_ras_affine(
             if norm3(step) > 1e-9 {
                 step
             } else {
-                let dz = if fallback_slice_spacing > 0.0 { fallback_slice_spacing } else { 1.0 };
+                let dz = if fallback_slice_spacing > 0.0 {
+                    fallback_slice_spacing
+                } else {
+                    1.0
+                };
                 [n[0] * dz, n[1] * dz, n[2] * dz]
             }
         } else {
-            let dz = if fallback_slice_spacing > 0.0 { fallback_slice_spacing } else { 1.0 };
+            let dz = if fallback_slice_spacing > 0.0 {
+                fallback_slice_spacing
+            } else {
+                1.0
+            };
             [n[0] * dz, n[1] * dz, n[2] * dz]
         }
     } else {
-        let dz = if fallback_slice_spacing > 0.0 { fallback_slice_spacing } else { 1.0 };
+        let dz = if fallback_slice_spacing > 0.0 {
+            fallback_slice_spacing
+        } else {
+            1.0
+        };
         [n[0] * dz, n[1] * dz, n[2] * dz]
     };
 
@@ -166,20 +187,29 @@ pub fn mat4_to_nifti_qform(m: &Mat4) -> ([f64; 3], [f64; 3], f64, [f64; 3], bool
     let mut dx = (r[0][0] * r[0][0] + r[1][0] * r[1][0] + r[2][0] * r[2][0]).sqrt();
     let mut dy = (r[0][1] * r[0][1] + r[1][1] * r[1][1] + r[2][1] * r[2][1]).sqrt();
     let mut dz = (r[0][2] * r[0][2] + r[1][2] * r[1][2] + r[2][2] * r[2][2]).sqrt();
-    if dx < 1e-12 { dx = 1.0; }
-    if dy < 1e-12 { dy = 1.0; }
-    if dz < 1e-12 { dz = 1.0; }
+    if dx < 1e-12 {
+        dx = 1.0;
+    }
+    if dy < 1e-12 {
+        dy = 1.0;
+    }
+    if dz < 1e-12 {
+        dz = 1.0;
+    }
 
-    for i in 0..3 {
-        r[i][0] /= dx;
-        r[i][1] /= dy;
-        r[i][2] /= dz;
+    for row in &mut r {
+        row[0] /= dx;
+        row[1] /= dy;
+        row[2] /= dz;
     }
 
     let c0 = [r[0][0], r[1][0], r[2][0]];
     let c1 = [r[0][1], r[1][1], r[2][1]];
     let c2 = [r[0][2], r[1][2], r[2][2]];
-    let max_shear = dot3(c0, c1).abs().max(dot3(c0, c2).abs()).max(dot3(c1, c2).abs());
+    let max_shear = dot3(c0, c1)
+        .abs()
+        .max(dot3(c0, c2).abs())
+        .max(dot3(c1, c2).abs());
     let has_shear = max_shear > 1e-4;
 
     let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
@@ -215,22 +245,52 @@ pub fn mat4_to_nifti_qform(m: &Mat4) -> ([f64; 3], [f64; 3], f64, [f64; 3], bool
             let mut cc = 0.25 * (r[0][1] + r[1][0]) / bb;
             let mut dd = 0.25 * (r[0][2] + r[2][0]) / bb;
             let aa = 0.25 * (r[2][1] - r[1][2]) / bb;
-            if aa < 0.0 { bb = -bb; cc = -cc; dd = -dd; }
-            b = bb; c = cc; d = dd;
+            if aa < 0.0 {
+                bb = -bb;
+                cc = -cc;
+                dd = -dd;
+            }
+            b = bb;
+            c = cc;
+            d = dd;
         } else if yd > 1.0 {
             let mut cc = 0.5 * yd.sqrt();
             let mut bb = 0.25 * (r[0][1] + r[1][0]) / cc;
             let mut dd = 0.25 * (r[1][2] + r[2][1]) / cc;
             let aa = 0.25 * (r[0][2] - r[2][0]) / cc;
-            if aa < 0.0 { bb = -bb; cc = -cc; dd = -dd; }
-            b = bb; c = cc; d = dd;
+            if aa < 0.0 {
+                bb = -bb;
+                cc = -cc;
+                dd = -dd;
+            }
+            b = bb;
+            c = cc;
+            d = dd;
         } else {
             let mut dd = 0.5 * zd.max(0.0).sqrt();
-            let mut bb = if dd > 1e-12 { 0.25 * (r[0][2] + r[2][0]) / dd } else { 0.0 };
-            let mut cc = if dd > 1e-12 { 0.25 * (r[1][2] + r[2][1]) / dd } else { 0.0 };
-            let aa = if dd > 1e-12 { 0.25 * (r[1][0] - r[0][1]) / dd } else { 0.0 };
-            if aa < 0.0 { bb = -bb; cc = -cc; dd = -dd; }
-            b = bb; c = cc; d = dd;
+            let mut bb = if dd > 1e-12 {
+                0.25 * (r[0][2] + r[2][0]) / dd
+            } else {
+                0.0
+            };
+            let mut cc = if dd > 1e-12 {
+                0.25 * (r[1][2] + r[2][1]) / dd
+            } else {
+                0.0
+            };
+            let aa = if dd > 1e-12 {
+                0.25 * (r[1][0] - r[0][1]) / dd
+            } else {
+                0.0
+            };
+            if aa < 0.0 {
+                bb = -bb;
+                cc = -cc;
+                dd = -dd;
+            }
+            b = bb;
+            c = cc;
+            d = dd;
         }
     }
 
@@ -270,7 +330,6 @@ pub fn nifti_qform_to_mat4(
 }
 
 fn polar_orthogonalize(mut q: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    // Gram-Schmidt orthogonalization preserving column 0 and 1
     let mut c0 = normalize3([q[0][0], q[1][0], q[2][0]]);
     let raw1 = [q[0][1], q[1][1], q[2][1]];
     let proj = dot3(raw1, c0);
@@ -280,7 +339,6 @@ fn polar_orthogonalize(mut q: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
         raw1[2] - proj * c0[2],
     ]);
     let c2 = normalize3(cross3(c0, c1));
-    // Re-ensure unit length
     c0 = normalize3(c0);
     for i in 0..3 {
         q[i][0] = c0[i];

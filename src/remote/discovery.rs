@@ -1,3 +1,4 @@
+use crate::core::env_config::USER_AGENT;
 use crate::remote::pkt_line::{self, PktLine};
 use crate::remote::types::{RefAdvertisement, RemoteError, RemoteRef, ServerCapabilities};
 use crate::storage::hash::ObjectHash;
@@ -10,7 +11,9 @@ pub enum DiscoveryHeader {
 
 pub fn parse_initial_advertisement(packets: &[PktLine]) -> Result<DiscoveryHeader, RemoteError> {
     if packets.is_empty() {
-        return Err(RemoteError::Protocol("empty response from remote git server".into()));
+        return Err(RemoteError::Protocol(
+            "empty response from remote git server".into(),
+        ));
     }
     let first_line = packets[0]
         .as_trimmed_str()
@@ -43,10 +46,10 @@ fn parse_v2_capabilities(packets: &[PktLine]) -> Result<ServerCapabilities, Remo
         if pkt.is_flush() {
             break;
         }
-        if let Some(s) = pkt.as_trimmed_str() {
-            if !s.is_empty() {
-                cap_strings.push(s.to_string());
-            }
+        if let Some(s) = pkt.as_trimmed_str()
+            && !s.is_empty()
+        {
+            cap_strings.push(s.to_string());
         }
     }
     let slices: Vec<&str> = cap_strings.iter().map(String::as_str).collect();
@@ -56,7 +59,7 @@ fn parse_v2_capabilities(packets: &[PktLine]) -> Result<ServerCapabilities, Remo
 pub fn build_v2_ls_refs_request() -> Result<Vec<u8>, RemoteError> {
     let mut body = Vec::new();
     body.extend_from_slice(&pkt_line::encode_str("command=ls-refs\n")?);
-    body.extend_from_slice(&pkt_line::encode_str("agent=git-med/0.2.0\n")?);
+    body.extend_from_slice(&pkt_line::encode_str(&format!("agent={USER_AGENT}\n"))?);
     body.extend_from_slice(pkt_line::encode_delim());
     body.extend_from_slice(&pkt_line::encode_str("symrefs\n")?);
     body.extend_from_slice(&pkt_line::encode_str("peel\n")?);
@@ -147,30 +150,30 @@ fn parse_v1_advertisement(
                 Some(idx) => (&line_bytes[..idx], Some(&line_bytes[idx + 1..])),
                 None => (line_bytes, None),
             };
-            if let Some(raw_caps) = cap_part {
-                if let Ok(s) = std::str::from_utf8(raw_caps) {
-                    let entries: Vec<&str> = s.split_whitespace().collect();
-                    capabilities = ServerCapabilities::parse(&entries);
-                    if let Some(t) = capabilities.symrefs.get("HEAD") {
-                        default_branch = Some(t.clone());
-                    }
+            if let Some(raw_caps) = cap_part
+                && let Ok(s) = std::str::from_utf8(raw_caps)
+            {
+                let entries: Vec<&str> = s.split_whitespace().collect();
+                capabilities = ServerCapabilities::parse(&entries);
+                if let Some(t) = capabilities.symrefs.get("HEAD") {
+                    default_branch = Some(t.clone());
                 }
             }
             let ref_str = std::str::from_utf8(ref_part)
                 .map_err(|e| RemoteError::Protocol(e.to_string()))?
                 .trim();
-            if let Some((h, name)) = ref_str.split_once(' ') {
-                if name != "capabilities^{}" {
-                    let hash = ObjectHash::from_hex(h)
-                        .map_err(|e| RemoteError::InvalidHash(format!("{e}: '{h}'")))?;
-                    let symref_target = capabilities.symrefs.get(name).cloned();
-                    refs.push(RemoteRef {
-                        name: name.to_string(),
-                        hash,
-                        symref_target,
-                        peeled: None,
-                    });
-                }
+            if let Some((h, name)) = ref_str.split_once(' ')
+                && name != "capabilities^{}"
+            {
+                let hash = ObjectHash::from_hex(h)
+                    .map_err(|e| RemoteError::InvalidHash(format!("{e}: '{h}'")))?;
+                let symref_target = capabilities.symrefs.get(name).cloned();
+                refs.push(RemoteRef {
+                    name: name.to_string(),
+                    hash,
+                    symref_target,
+                    peeled: None,
+                });
             }
             continue;
         }
