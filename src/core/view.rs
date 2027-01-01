@@ -1,247 +1,144 @@
-use std::fs;
 use std::path::Path;
 
-use crate::core::tree::load_or_init_tree;
-use crate::views::get_view_in;
+use crate::storage::commit::resolve_head;
+use crate::storage::tree::TreeNode;
+use crate::storage::RepoLayout;
+use crate::views::{convert_between_standards, materialize_tree_into_view, resolve_standard_for_repo};
+use crate::views::traits::{ConversionReport, ConvertContext};
 
-/// Read and normalize the view name from `view_path`.
-/// Returns `"smart"` by default if the file is missing or empty.
-pub fn read_view_name(view_path: &Path) -> Result<String, String> {
-    match fs::read_to_string(view_path) {
-        Ok(content) => {
-            let trimmed = content.trim().to_ascii_lowercase();
-            if trimmed.is_empty() {
-                Ok("smart".to_string())
-            } else {
-                Ok(trimmed)
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("smart".to_string()),
-        Err(e) => Err(format!("failed to read {}: {}", view_path.display(), e)),
-    }
-}
-
-/// Write the view name to `view_path` with a trailing newline.
-pub fn set_view_name(view_path: &Path, view_name: &str) -> Result<(), String> {
-    fs::write(view_path, format!("{}\n", view_name))
-        .map_err(|e| format!("failed to write {}: {}", view_path.display(), e))
-}
-
-/// Query the current view or switch to a new view and write the workspace.
-pub fn view_in(repo_root: &Path, target_view: Option<&str>) -> Result<String, String> {
-    let git_med_dir = repo_root.join(".git-med");
-    if !git_med_dir.is_dir() {
-        return Err(format!(
-            "not a git-med repository (or any of the parent directories): {}",
-            repo_root.display()
-        ));
+/// Switch a repository's working-tree view (`SMART`, `DICOM`, `BIDS`, `BraTS`, or custom Python standard).
+/// Writes `.git-med/VIEW` and `.git-med/view_map.json` (zero `.view.*` dotfiles in working tree!).
+pub fn switch_view_in(repo_root: &Path, target_view: &str) -> Result<String, String> {
+    let layout = RepoLayout::worktree(repo_root);
+    if !layout.exists() {
+        return Err(format!("not a git-med repository: {}", repo_root.display()));
     }
 
-    let view_path = git_med_dir.join("VIEW");
+    // Validate & snapshot custom converter (if global) BEFORE mutating VIEW or working tree!
+    let standard = resolve_standard_for_repo(&layout, target_view)?;
+    let canonical = standard.name().to_string();
 
-    match target_view {
-        None => {
-            let current = read_view_name(&view_path)?;
-            Ok(format!("Current view: {}", current))
-        }
-        Some(raw_target) => {
-            let target = raw_target.trim().to_ascii_lowercase();
-            if !matches!(target.as_str(), "smart" | "dicom" | "brats") {
-                return Err(format!(
-                    "unsupported view '{}'. Valid options are: smart, dicom, brats",
-                    raw_target
-                ));
-            }
+    let mut tree = TreeNode::load_index(&layout.index_path())
+        .map_err(|e| format!("failed loading index: {e}"))?;
+    let (_, head_opt) = resolve_head(&layout).map_err(|e| e.to_string())?;
+    let ctx = ConvertContext::for_repo(&layout, head_opt);
 
-            set_view_name(&view_path, &target)?;
-
-            let index_path = git_med_dir.join("index");
-            let tree = load_or_init_tree(&index_path)?;
-
-            let view = get_view_in(&target, repo_root)
-                .ok_or_else(|| format!("unsupported view '{}'", target))?;
-
-            view.write(&tree.root)
-                .map_err(|e| format!("view write failed: {}", e))?;
-
-            Ok(format!("Switched view to '{}'", target))
-        }
+    if !tree.is_empty_dir() {
+        materialize_tree_into_view(&layout, &mut tree, &canonical, repo_root, &ctx)?;
+        tree.save_index(&layout.index_path())
+            .map_err(|e| format!("failed updating index: {e}"))?;
     }
+
+    layout
+        .write_view_name(&canonical)
+        .map_err(|e| format!("failed updating VIEW: {e}"))?;
+    Ok(canonical)
 }
 
-pub fn view(args: &[String]) {
-    let target = if args.len() >= 3 {
-        Some(args[2].as_str())
-    } else {
-        None
+/// Standalone conversion between any two standards (`git-med convert --from <std> --to <std> <src> <dst>`).
+pub fn convert_dirs(
+    from_std: &str,
+    to_std: &str,
+    src_dir: &Path,
+    dst_dir: &Path,
+    repo_root: Option<&Path>,
+) -> Result<ConversionReport, String> {
+    let layout_opt = repo_root.map(RepoLayout::worktree).filter(|l| l.exists());
+    let ctx = match &layout_opt {
+        Some(l) => {
+            let head = resolve_head(l).ok().and_then(|(_, h)| h);
+            ConvertContext::for_repo(l, head)
+        }
+        None => ConvertContext::standalone(),
     };
+    convert_between_standards(from_std, to_std, src_dir, dst_dir, &ctx)
+}
 
-    match view_in(Path::new("."), target) {
-        Ok(msg) => println!("{}", msg),
-        Err(err) => {
-            eprintln!("git-med view failed: {}", err);
+#[cfg(feature = "cli")]
+pub fn view_cli(args: &[String]) {
+    let repo_root = Path::new(".");
+    let layout = RepoLayout::worktree(repo_root);
+    if args.len() < 3 {
+        match layout.read_view_name() {
+            Ok(v) => println!("{v}"),
+            Err(e) => {
+                eprintln!("git-med view failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    match switch_view_in(repo_root, &args[2]) {
+        Ok(canonical) => println!("Switched view to '{canonical}'."),
+        Err(e) => {
+            eprintln!("git-med view failed: {e}");
             std::process::exit(1);
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::add::add_in;
-    use crate::core::init::init_at;
-    use crate::tester::generate::sample::dicom;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT_TEST_ID: AtomicUsize = AtomicUsize::new(0);
-
-    struct ViewTempRepo {
-        path: PathBuf,
-    }
-
-    impl ViewTempRepo {
-        fn new(prefix: &str) -> Self {
-            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "git_med_view_test_{}_{}_{}",
-                prefix,
-                std::process::id(),
-                id
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("failed to create temp test dir");
-            Self { path }
-        }
-    }
-
-    impl Drop for ViewTempRepo {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    #[test]
-    fn test_view_not_in_repo() {
-        let repo = ViewTempRepo::new("not_repo");
-        let result = view_in(&repo.path, None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not a git-med repository"));
-    }
-
-    #[test]
-    fn test_view_get_default() {
-        let repo = ViewTempRepo::new("get_default");
-        init_at(&repo.path);
-
-        let result = view_in(&repo.path, None).unwrap();
-        assert_eq!(result, "Current view: smart");
-    }
-
-    #[test]
-    fn test_view_switch_invalid_name() {
-        let repo = ViewTempRepo::new("invalid_name");
-        init_at(&repo.path);
-
-        let result = view_in(&repo.path, Some("unknown_view"));
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("unsupported view 'unknown_view'"));
-    }
-
-    #[test]
-    fn test_view_switch_empty_repo() {
-        let repo = ViewTempRepo::new("switch_empty");
-        init_at(&repo.path);
-
-        let res = view_in(&repo.path, Some("brats")).unwrap();
-        assert_eq!(res, "Switched view to 'brats'");
-        assert_eq!(view_in(&repo.path, None).unwrap(), "Current view: brats");
-
-        let res2 = view_in(&repo.path, Some("DICOM")).unwrap();
-        assert_eq!(res2, "Switched view to 'dicom'");
-        assert_eq!(view_in(&repo.path, None).unwrap(), "Current view: dicom");
-    }
-
-    #[test]
-    fn test_view_switch_and_materialize_brats_and_dicom() {
-        let repo = ViewTempRepo::new("switch_materialize");
-        init_at(&repo.path);
-
-        // Switch to DICOM view initially
-        view_in(&repo.path, Some("dicom")).expect("switch to dicom failed");
-        assert_eq!(
-            read_view_name(&repo.path.join(".git-med/VIEW")).unwrap(),
-            "dicom"
-        );
-
-        // Generate DICOM dataset in repo
-        dicom(&repo.path, 1, 1, 1, 1);
-
-        // Run add to index the tree (converts instances to NIfTI-2 objects and meta drafts)
-        add_in(&repo.path).expect("add_in failed");
-
-        // Switch to BraTS
-        let res_brats = view_in(&repo.path, Some("brats")).expect("switch to brats failed");
-        assert_eq!(res_brats, "Switched view to 'brats'");
-        assert_eq!(
-            read_view_name(&repo.path.join(".git-med/VIEW")).unwrap(),
-            "brats"
-        );
-
-        // Check that BraTS sidecar exists: .view.<filename>
-        let mut found_brats_sidecar = false;
-        fn search_sidecar(dir: &Path, found: &mut bool) {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() && entry.file_name() != ".git-med" {
-                        search_sidecar(&path, found);
-                    } else if entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".view.")
-                    {
-                        *found = true;
-                    }
-                }
+#[cfg(feature = "cli")]
+pub fn convert_cli(args: &[String]) {
+    let mut from_std: Option<String> = None;
+    let mut to_std: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from" if i + 1 < args.len() => {
+                from_std = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--to" if i + 1 < args.len() => {
+                to_std = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--from=") => {
+                from_std = Some(s.strip_prefix("--from=").unwrap().to_string());
+                i += 1;
+            }
+            s if s.starts_with("--to=") => {
+                to_std = Some(s.strip_prefix("--to=").unwrap().to_string());
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                positionals.push(other.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("git-med convert failed: unknown option '{other}'");
+                std::process::exit(1);
             }
         }
-        search_sidecar(&repo.path, &mut found_brats_sidecar);
-        assert!(found_brats_sidecar, "Expected BraTS sidecar file to exist");
+    }
 
-        // Switch back to DICOM
-        let res_dicom = view_in(&repo.path, Some("dicom")).expect("switch to dicom failed");
-        assert_eq!(res_dicom, "Switched view to 'dicom'");
-        assert_eq!(
-            read_view_name(&repo.path.join(".git-med/VIEW")).unwrap(),
-            "dicom"
-        );
+    let (Some(from_s), Some(to_s), Some(src), Some(dst)) = (
+        from_std,
+        to_std,
+        positionals.first(),
+        positionals.get(1),
+    ) else {
+        eprintln!("Usage: git-med convert --from <std> --to <std> <src_dir> <dst_dir>");
+        std::process::exit(1);
+    };
 
-        // Check that DICOM files (.dcm) exist
-        let mut found_dcm = false;
-        fn search_dcm(dir: &Path, found: &mut bool) {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() && entry.file_name() != ".git-med" {
-                        search_dcm(&path, found);
-                    } else if path.extension().map(|e| e == "dcm").unwrap_or(false) {
-                        *found = true;
-                    }
-                }
-            }
+    let repo_opt = RepoLayout::discover(Path::new("."))
+        .ok()
+        .and_then(|l| l.worktree);
+    match convert_dirs(
+        &from_s,
+        &to_s,
+        Path::new(src),
+        Path::new(dst),
+        repo_opt.as_deref(),
+    ) {
+        Ok(rep) => println!(
+            "Converted {} -> {} ({} file(s) written to {}).",
+            rep.from_standard, rep.to_standard, rep.files_written, dst
+        ),
+        Err(e) => {
+            eprintln!("git-med convert failed: {e}");
+            std::process::exit(1);
         }
-        search_dcm(&repo.path, &mut found_dcm);
-        assert!(found_dcm, "Expected reconstructed .dcm file to exist");
-
-        // Switch to Smart
-        let res_smart = view_in(&repo.path, Some("smart")).expect("switch to smart failed");
-        assert_eq!(res_smart, "Switched view to 'smart'");
-        assert_eq!(
-            read_view_name(&repo.path.join(".git-med/VIEW")).unwrap(),
-            "smart"
-        );
     }
 }

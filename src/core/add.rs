@@ -1,766 +1,447 @@
-use crate::core::tree::load_or_init_tree;
-use crate::core::tree::{ChildrenType, NodeRef, get_or_insert_child, get_or_insert_meta};
-use crate::views::smart::is_metafile;
-use crate::views::traits::View;
-use crate::views::{self, get_view_in};
-use regex::Regex;
-use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+#[cfg(feature = "cli")]
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
-struct IndexLockGuard {
-    path: PathBuf,
-    armed: bool,
+use crate::smart::ComplianceReport;
+use crate::storage::commit::resolve_head;
+use crate::storage::lfs::{ingest_lfs_file, is_lfs_tracked, load_lfs_patterns};
+use crate::storage::lfs_tree::{ingest_lfs_directory, is_atomic_lfs_dir_name};
+use crate::storage::object::write_object_from_file;
+use crate::storage::tree::{EntryKind, FileStatCache, IndexLock, TreeNode};
+use crate::storage::{ObjectType, RepoLayout};
+#[cfg(feature = "cli")]
+use crate::views::custom_python::{list_custom_standards, scaffold_custom_standard};
+use crate::views::dicom::make_ephemeral_stage;
+use crate::views::resolve_standard_for_repo;
+use crate::views::traits::{collect_workspace_files, ConvertContext, StandardId};
+
+#[derive(Debug)]
+pub enum AddError {
+    /// Strict atomic compliance failure: 0 objects written, index bit-for-bit untouched.
+    NonCompliant(ComplianceReport),
+    Other(String),
 }
 
-impl IndexLockGuard {
-    fn acquire(path: PathBuf) -> Result<Self, String> {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| format!("failed to acquire {}: {}", path.display(), e))?;
-        Ok(Self { path, armed: true })
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for IndexLockGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
+impl std::fmt::Display for AddError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonCompliant(rep) => write!(f, "{}", rep.format_human()),
+            Self::Other(msg) => f.write_str(msg),
         }
     }
 }
 
-fn compile_gitignore_pattern(line: &str) -> Option<Regex> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
-        return None;
-    }
-    let anchored = trimmed.starts_with('/');
-    let pat = trimmed.trim_start_matches('/').trim_end_matches('/');
-    if pat.is_empty() {
-        return None;
+impl std::error::Error for AddError {}
+
+#[derive(Debug, Clone)]
+pub struct AddSummary {
+    pub standard: String,
+    pub staged_files: usize,
+    pub preserved_dehydrated_lfs: usize,
+}
+
+/// Atomically validate and stage the working tree of `repo_root` against the active standard.
+///
+/// Guarantees:
+/// 1. Runs `active_standard.is_on_standard(...)` strictly read-only BEFORE touching `.git-med/objects/`,
+///    `.git-med/lfs/objects/`, or `.git-med/index`.
+/// 2. If non-compliant, returns `Err(AddError::NonCompliant(report))` with **zero objects written**
+///    and `.git-med/index` bit-for-bit untouched!
+/// 3. Preserves unmaterialized (`materialized == false`) LFS entries from partial clones (`--without-lfs`)
+///    so editing metadata or adding new files never deletes dehydrated remote data.
+pub fn add_in(repo_root: &Path, target_paths: &[PathBuf]) -> Result<AddSummary, AddError> {
+    let layout = RepoLayout::worktree(repo_root);
+    if !layout.exists() {
+        return Err(AddError::Other(format!(
+            "not a git-med repository: {}",
+            repo_root.display()
+        )));
     }
 
-    let mut re_str = String::from(if anchored { "^" } else { "(^|/)" });
-    let chars: Vec<char> = pat.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '*' {
-            if i + 1 < chars.len() && chars[i + 1] == '*' {
-                if i + 2 < chars.len() && chars[i + 2] == '/' {
-                    re_str.push_str("(.*/)?");
-                    i += 3;
-                } else {
-                    re_str.push_str(".*");
-                    i += 2;
+    // 1. Acquire exclusive RAII index lock (auto-deleted on any failure/panic)
+    let index_lock = IndexLock::acquire(&layout).map_err(|e| AddError::Other(e.to_string()))?;
+
+    // 2. Resolve active standard from `.git-med/VIEW`
+    let view_name = layout
+        .read_view_name()
+        .map_err(|e| AddError::Other(format!("failed reading VIEW: {e}")))?;
+    let standard = resolve_standard_for_repo(&layout, &view_name).map_err(AddError::Other)?;
+
+    // 3. Collect candidate files (either full workspace or user-specified paths)
+    let candidates = collect_target_candidates(repo_root, target_paths)
+        .map_err(|e| AddError::Other(format!("failed scanning files: {e}")))?;
+
+    // 4. STRICT READ-ONLY COMPLIANCE GATE (`is_on_standard`) — ZERO MUTATION ON FAILURE!
+    let report = standard
+        .is_on_standard(repo_root, &candidates)
+        .map_err(AddError::Other)?;
+    if !report.compliant {
+        // IndexLock drops cleanly here, removing `.git-med/index.lock` with 0 objects written!
+        return Err(AddError::NonCompliant(report));
+    }
+
+    // 5. Load existing index to preserve stat cache & unmaterialized partial-clone LFS entries
+    let existing_tree = TreeNode::load_index(&layout.index_path())
+        .map_err(|e| AddError::Other(format!("failed loading index: {e}")))?;
+
+    // 6. Stage into canonical SMART layout (either directly for SMART, or via `standard.to_smart` into temp dir)
+    let mut new_tree = TreeNode::new_root();
+    let patterns = load_lfs_patterns(&layout);
+    let staged_count: usize;
+
+    if standard.id() == StandardId::Internal(crate::views::traits::InternalStandard::Smart) {
+        let smart_items = collect_workspace_files(repo_root)
+            .map_err(|e| AddError::Other(e.to_string()))?;
+        staged_count = index_smart_directory(
+            &layout,
+            repo_root,
+            &smart_items,
+            &existing_tree,
+            &patterns,
+            &mut new_tree,
+        )
+        .map_err(AddError::Other)?;
+    } else {
+        let stage_dir = make_ephemeral_stage("add_stage").map_err(AddError::Other)?;
+        let stage_res = (|| -> Result<usize, String> {
+            let (_, head_opt) = resolve_head(&layout).map_err(|e| e.to_string())?;
+            let ctx = ConvertContext::for_repo(&layout, head_opt);
+            standard.to_smart(repo_root, &stage_dir, &ctx)?;
+
+            // Defense-in-depth: validate converted SMART tree before indexing a single byte
+            let smart_items = collect_workspace_files(&stage_dir).map_err(|e| e.to_string())?;
+            let smart_rep =
+                crate::smart::validator::validate_smart_workspace(&stage_dir, &smart_items);
+            if !smart_rep.compliant {
+                return Err(format!(
+                    "internal/custom conversion from '{}' produced invalid SMART output:\n{}",
+                    standard.name(),
+                    smart_rep.format_human()
+                ));
+            }
+            index_smart_directory(
+                &layout,
+                &stage_dir,
+                &smart_items,
+                &existing_tree,
+                &patterns,
+                &mut new_tree,
+            )
+        })();
+        let _ = fs::remove_dir_all(&stage_dir);
+        staged_count = stage_res.map_err(AddError::Other)?;
+
+        // Also preserve SMART-only non-view assets (e.g. `*.ome.zarr/`, `data/stimuli`, `_meta.json`)
+        // that cannot be represented in lossy/subset views like DICOM/BIDS/BraTS!
+        preserve_non_projected_smart_assets(&layout, standard.as_ref(), &existing_tree, &mut new_tree);
+    }
+
+    // 7. Preserve unmaterialized (`materialized == false`) LFS entries from partial clones
+    let preserved_dehydrated = preserve_unmaterialized_lfs(&existing_tree, &mut new_tree);
+
+    // 8. Compute SHA-256 tree hashes & atomically commit `.git-med/index`
+    new_tree
+        .compute_tree_hash()
+        .map_err(|e| AddError::Other(format!("failed computing tree hash: {e}")))?;
+    index_lock
+        .commit(&new_tree)
+        .map_err(|e| AddError::Other(format!("failed committing index: {e}")))?;
+
+    Ok(AddSummary {
+        standard: standard.name().to_string(),
+        staged_files: staged_count,
+        preserved_dehydrated_lfs: preserved_dehydrated,
+    })
+}
+
+fn collect_target_candidates(repo_root: &Path, target_paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    if target_paths.is_empty() {
+        return collect_workspace_files(repo_root);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in target_paths {
+        let abs = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            repo_root.join(raw)
+        };
+        if !abs.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("pathspec '{}' did not match any files", raw.display()),
+            ));
+        }
+        if abs.is_dir() {
+            let name = abs.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if is_atomic_lfs_dir_name(name) {
+                if seen.insert(abs.clone()) {
+                    out.push(abs);
                 }
             } else {
-                re_str.push_str("[^/]*");
-                i += 1;
+                for f in collect_workspace_files(&abs)? {
+                    if seen.insert(f.clone()) {
+                        out.push(f);
+                    }
+                }
             }
-        } else if chars[i] == '?' {
-            re_str.push_str("[^/]");
-            i += 1;
-        } else {
-            let mut buf = [0u8; 4];
-            re_str.push_str(&regex::escape(chars[i].encode_utf8(&mut buf)));
-            i += 1;
+        } else if abs.is_file() && seen.insert(abs.clone()) {
+            out.push(abs);
         }
     }
-    re_str.push_str("(/|$)");
-    Regex::new(&re_str).ok()
+    out.sort();
+    Ok(out)
 }
 
-fn build_skip_patterns(repo_root: &Path) -> Vec<Regex> {
-    let mut patterns = vec![
-        Regex::new(r"(^|/)\.git(/|$)").unwrap(),
-        Regex::new(r"(^|/)\.git-med(/|$)").unwrap(),
-        Regex::new(r"(^|/)\.view").unwrap(),
-    ];
-
-    if let Ok(gitignore_content) = fs::read_to_string(repo_root.join(".gitignore")) {
-        for line in gitignore_content.lines() {
-            if let Some(re) = compile_gitignore_pattern(line) {
-                patterns.push(re);
-            }
+fn index_smart_directory(
+    layout: &RepoLayout,
+    smart_root: &Path,
+    items: &[PathBuf],
+    existing_tree: &TreeNode,
+    lfs_patterns: &[String],
+    out_tree: &mut TreeNode,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    for abs in items {
+        let rel = abs
+            .strip_prefix(smart_root)
+            .map_err(|e| format!("path outside root: {e}"))?;
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_str.is_empty() || rel_str.starts_with(".git-med") || rel_str.starts_with(".git") {
+            continue;
         }
-    }
-    patterns
-}
+        let segs: Vec<&str> = rel_str.split('/').collect();
+        let depth = segs.len() - 1;
+        let fname = *segs.last().unwrap();
 
-fn should_skip(rel_path: &Path, skip: &[Regex]) -> bool {
-    let Some(path_str) = rel_path.to_str() else {
-        return false;
-    };
-    skip.iter().any(|re| re.is_match(path_str))
-}
-
-fn normalize_rel_path(repo_root: &Path, path: &Path) -> Option<PathBuf> {
-    let stripped = path.strip_prefix(repo_root).ok()?;
-    let mut normalized = PathBuf::new();
-    for comp in stripped.components() {
-        if let Component::Normal(part) = comp {
-            normalized.push(part);
-        }
-    }
-    Some(normalized)
-}
-
-fn mark_visited(nodes: &[&NodeRef]) {
-    for node in nodes {
-        node.borrow_mut().visited = true;
-    }
-}
-
-fn index_file_with_view(
-    repo_root: &Path,
-    rel_path: &Path,
-    root: &NodeRef,
-    view: &mut dyn View,
-) -> Result<(), String> {
-    if !view.is_trackable(rel_path) {
-        return Ok(());
-    }
-
-    let attrs = view.index(rel_path);
-    let file_id = rel_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("missing file name for {}", rel_path.display()))?;
-    let err_msg = || format!("failed to index {}", rel_path.display());
-
-    let Some(task_id) = attrs.task else {
-        let meta_node = get_or_insert_meta(root, file_id);
-        views::index_root_in(view, repo_root, rel_path, &meta_node).map_err(|_| err_msg())?;
-        return Ok(());
-    };
-    let task_node =
-        get_or_insert_child(root, &task_id, ChildrenType::Attributes).map_err(|_| err_msg())?;
-
-    let Some(source_id) = attrs.source else {
-        let meta_node = get_or_insert_meta(&task_node, file_id);
-        views::index_task_in(view, repo_root, rel_path, &meta_node).map_err(|_| err_msg())?;
-        mark_visited(&[&task_node]);
-        return Ok(());
-    };
-    let source_node = get_or_insert_child(&task_node, &source_id, ChildrenType::Attributes)
-        .map_err(|_| err_msg())?;
-
-    let Some(subject_id) = attrs.subject else {
-        let meta_node = get_or_insert_meta(&source_node, file_id);
-        views::index_source_in(view, repo_root, rel_path, &meta_node, &task_id)
-            .map_err(|_| err_msg())?;
-        mark_visited(&[&task_node, &source_node]);
-        return Ok(());
-    };
-    let subject_node = get_or_insert_child(&source_node, &subject_id, ChildrenType::Attributes)
-        .map_err(|_| err_msg())?;
-
-    let Some(study_id) = attrs.study else {
-        let meta_node = get_or_insert_meta(&subject_node, file_id);
-        views::index_subject_in(view, repo_root, rel_path, &meta_node, &task_id, &source_id)
-            .map_err(|_| err_msg())?;
-        mark_visited(&[&task_node, &source_node, &subject_node]);
-        return Ok(());
-    };
-    let study_node = get_or_insert_child(&subject_node, &study_id, ChildrenType::Attributes)
-        .map_err(|_| err_msg())?;
-
-    let Some(series_id) = attrs.series else {
-        let meta_node = get_or_insert_meta(&study_node, file_id);
-        views::index_study_in(
-            view,
-            repo_root,
-            rel_path,
-            &meta_node,
-            &task_id,
-            &source_id,
-            &subject_id,
-        )
-        .map_err(|_| err_msg())?;
-        mark_visited(&[&task_node, &source_node, &subject_node, &study_node]);
-        return Ok(());
-    };
-    let series_node =
-        get_or_insert_child(&study_node, &series_id, ChildrenType::Files).map_err(|_| err_msg())?;
-
-    let Some(instance_id) = attrs.instance else {
-        let meta_node = get_or_insert_meta(&series_node, file_id);
-        views::index_series_in(
-            view,
-            repo_root,
-            rel_path,
-            &meta_node,
-            &task_id,
-            &source_id,
-            &subject_id,
-            &study_id,
-        )
-        .map_err(|_| err_msg())?;
-        mark_visited(&[
-            &task_node,
-            &source_node,
-            &subject_node,
-            &study_node,
-            &series_node,
-        ]);
-        return Ok(());
-    };
-
-    let instance_node = get_or_insert_child(&series_node, &instance_id, ChildrenType::None)
-        .map_err(|_| err_msg())?;
-    let target_node = if is_metafile(rel_path) {
-        get_or_insert_meta(&instance_node, file_id)
-    } else {
-        Rc::clone(&instance_node)
-    };
-
-    views::index_instance_in(
-        view,
-        repo_root,
-        rel_path,
-        &target_node,
-        &task_id,
-        &source_id,
-        &subject_id,
-        &study_id,
-        &series_id,
-    )
-    .map_err(|_| err_msg())?;
-
-    mark_visited(&[
-        &task_node,
-        &source_node,
-        &subject_node,
-        &study_node,
-        &series_node,
-        &instance_node,
-    ]);
-    Ok(())
-}
-
-fn dfs_in(repo_root: &Path, root: &NodeRef, view: &mut dyn View) -> Result<(), String> {
-    let skip = build_skip_patterns(repo_root);
-    let mut fringe: VecDeque<PathBuf> = VecDeque::new();
-    fringe.push_back(repo_root.to_path_buf());
-
-    while let Some(dir) = fringe.pop_front() {
-        let entries =
-            fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {}", dir.display(), e))?;
-        for entry in entries {
-            let entry =
-                entry.map_err(|e| format!("failed to read entry in {}: {}", dir.display(), e))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|e| format!("failed to inspect {}: {}", entry.path().display(), e))?;
-            let path = entry.path();
-            let Some(rel_path) = normalize_rel_path(repo_root, &path) else {
-                continue;
-            };
-            if rel_path.as_os_str().is_empty() || should_skip(&rel_path, &skip) {
-                continue;
+        let leaf = if abs.is_dir() && is_atomic_lfs_dir_name(fname) {
+            let (obj_h, lfs_h, total_sz) = ingest_lfs_directory(layout, abs, None)
+                .map_err(|e| format!("failed ingesting atomic directory '{rel_str}': {e}"))?;
+            TreeNode::new_leaf(fname, EntryKind::LfsTree, obj_h, Some(lfs_h), Some(total_sz), true)
+        } else if TreeNode::is_smart_meta_filename(fname, depth) {
+            let size = fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+            let obj_h = write_object_from_file(layout, abs, ObjectType::Meta)
+                .map_err(|e| format!("failed writing meta '{rel_str}': {e}"))?;
+            let mut node = TreeNode::new_leaf(fname, EntryKind::Meta, obj_h, None, Some(size), true);
+            if let Ok(st) = FileStatCache::from_path(abs) {
+                node.stat = st;
             }
-
-            if file_type.is_dir() {
-                fringe.push_back(path);
-            } else if file_type.is_file() {
-                index_file_with_view(repo_root, &rel_path, root, view)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_view_name(view_path: &Path) -> Result<String, String> {
-    match fs::read_to_string(view_path) {
-        Ok(content) => {
-            let trimmed = content.trim().to_ascii_lowercase();
-            if trimmed.is_empty() {
-                Ok("smart".to_string())
+            node
+        } else if is_lfs_tracked(Path::new(&rel_str), lfs_patterns) {
+            // Fast stat-cache check against existing index
+            let stat = FileStatCache::from_path(abs).ok();
+            let reused = stat.and_then(|st| {
+                existing_tree.get_path(&rel_str).and_then(|prev| {
+                    if prev.kind == EntryKind::LfsFile
+                        && prev.materialized
+                        && prev.stat == st
+                        && prev.object_hash.is_some()
+                    {
+                        Some(prev.clone())
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(prev) = reused {
+                prev
             } else {
-                Ok(trimmed)
+                let (obj_h, lfs_h, size) = ingest_lfs_file(layout, abs, None)
+                    .map_err(|e| format!("failed ingesting LFS file '{rel_str}': {e}"))?;
+                let mut node = TreeNode::new_leaf(
+                    fname,
+                    EntryKind::LfsFile,
+                    obj_h,
+                    Some(lfs_h),
+                    Some(size),
+                    true,
+                );
+                if let Some(st) = stat {
+                    node.stat = st;
+                }
+                node
+            }
+        } else {
+            let size = fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+            let obj_h = write_object_from_file(layout, abs, ObjectType::Blob)
+                .map_err(|e| format!("failed writing blob '{rel_str}': {e}"))?;
+            let mut node = TreeNode::new_leaf(fname, EntryKind::Blob, obj_h, None, Some(size), true);
+            if let Ok(st) = FileStatCache::from_path(abs) {
+                node.stat = st;
+            }
+            node
+        };
+
+        out_tree.insert_path(&rel_str, leaf)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn preserve_non_projected_smart_assets(
+    layout: &RepoLayout,
+    standard: &dyn crate::views::traits::Standard,
+    existing_tree: &TreeNode,
+    new_tree: &mut TreeNode,
+) {
+    let projected_smart_paths: HashSet<String> = standard
+        .project_paths(layout, existing_tree)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.smart_path)
+        .collect();
+
+    for entry in existing_tree.flatten() {
+        if !projected_smart_paths.contains(&entry.path) && new_tree.get_path(&entry.path).is_none() {
+            if let Some(orig) = existing_tree.get_path(&entry.path) {
+                let _ = new_tree.insert_path(&entry.path, orig.clone());
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("smart".to_string()),
-        Err(e) => Err(format!("failed to read {}: {}", view_path.display(), e)),
     }
 }
 
-/// Index all tracked files under `repo_root` into `<repo_root>/.git-med/index`.
-pub fn add_in(repo_root: &Path) -> Result<(), String> {
-    let git_med_dir = repo_root.join(".git-med");
-    if !git_med_dir.is_dir() {
-        return Err(format!("not a git-med repository: {}", repo_root.display()));
+fn preserve_unmaterialized_lfs(existing_tree: &TreeNode, new_tree: &mut TreeNode) -> usize {
+    let mut preserved = 0usize;
+    for entry in existing_tree.flatten() {
+        if !entry.materialized && entry.kind.is_lfs() && new_tree.get_path(&entry.path).is_none() {
+            if let Some(orig) = existing_tree.get_path(&entry.path) {
+                if new_tree.insert_path(&entry.path, orig.clone()).is_ok() {
+                    preserved += 1;
+                }
+            }
+        }
     }
-
-    let mut lock = IndexLockGuard::acquire(git_med_dir.join("index.lock"))?;
-    let view_name = read_view_name(&git_med_dir.join("VIEW"))?;
-    let mut view = get_view_in(&view_name, repo_root)
-        .ok_or_else(|| format!("unsupported view '{}'", view_name))?;
-
-    let index_path = git_med_dir.join("index");
-    let tree = load_or_init_tree(&index_path)?;
-    tree.reset_visited();
-    tree.root.borrow_mut().visited = true;
-
-    let draft_dir = git_med_dir.join("draft_object");
-    if draft_dir.exists() {
-        let _ = fs::remove_dir_all(&draft_dir);
-    }
-
-    dfs_in(repo_root, &tree.root, view.as_mut())?;
-    tree.prune_unvisited();
-
-    view.post_add(&tree.root)?;
-
-    tree.save(&lock.path)
-        .map_err(|e| format!("failed to save {}: {}", lock.path.display(), e))?;
-    fs::rename(&lock.path, &index_path)
-        .map_err(|e| format!("failed to update {}: {}", index_path.display(), e))?;
-    lock.disarm();
-    Ok(())
+    preserved
 }
 
-pub fn add(_args: &Vec<String>) {
-    if let Err(err) = add_in(Path::new(".")) {
-        eprintln!("git-med add failed: {}", err);
-        std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::init::init_at;
-    use crate::core::tree::{Children, Tree};
-    use crate::files::types::ObjectType;
-    use crate::files::utils::{Hash, hash};
-    use crate::tester::generate::sample::smart;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::thread;
-    use std::time::Duration;
-
-    static NEXT_TEST_ID: AtomicUsize = AtomicUsize::new(0);
-
-    struct AddTempRepo {
-        path: PathBuf,
-    }
-
-    impl AddTempRepo {
-        fn new(prefix: &str) -> Self {
-            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "git_med_add_test_{}_{}_{}",
-                prefix,
-                std::process::id(),
-                id
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("failed to create temp test dir");
-            Self { path }
+/// Interactive/non-interactive CLI handler for `git-med add [paths...] [--non-interactive]`.
+#[cfg(feature = "cli")]
+pub fn add_cli(args: &[String]) {
+    let mut non_interactive = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for a in &args[2..] {
+        if a == "--non-interactive" || a == "-n" {
+            non_interactive = true;
+        } else if a == "." || a == "--all" || a == "-A" {
+            paths.clear();
+        } else if !a.starts_with('-') {
+            paths.push(PathBuf::from(a));
         }
     }
 
-    impl Drop for AddTempRepo {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
+    let repo_root = Path::new(".");
+    match add_in(repo_root, &paths) {
+        Ok(summary) => {
+            println!(
+                "Staged {} file(s) using standard '{}'.",
+                summary.staged_files, summary.standard
+            );
+            if summary.preserved_dehydrated_lfs > 0 {
+                println!(
+                    "Preserved {} unmaterialized partial-clone LFS entry(ies).",
+                    summary.preserved_dehydrated_lfs
+                );
+            }
         }
-    }
+        Err(AddError::NonCompliant(report)) => {
+            eprintln!("{}", report.format_human());
+            eprintln!("Nothing was staged (.git-med/index is unchanged).");
 
-    fn get_child(parent: &NodeRef, name: &str) -> Option<NodeRef> {
-        let guard = parent.borrow();
-        match &guard.children {
-            Children::Attributes(map) => map.get(name).cloned(),
-            Children::Files(map) => map.get(name).cloned(),
-            Children::None => None,
+            let interactive = !non_interactive && io::stdin().is_terminal();
+            if !interactive {
+                eprintln!(
+                    "Options:\n  1. Fix the compliance issue(s) above and re-run `git-med add`\n  2. Or switch to a custom view: place converter.py in .git-med/custom_convert/<name>/ and run `git-med view <name>`"
+                );
+                std::process::exit(2);
+            }
+
+            let layout = RepoLayout::worktree(repo_root);
+            let existing_customs = list_custom_standards(&layout);
+            eprintln!("\nHow would you like to proceed?");
+            eprintln!("  [1] Use or create a custom view (optionally name it)");
+            eprintln!("  [2] Abort and fix the issue(s)");
+            eprint!("Select [1/2]: ");
+            let _ = io::stderr().flush();
+
+            let mut choice = String::new();
+            if io::stdin().read_line(&mut choice).is_err() || choice.trim() != "1" {
+                eprintln!("Aborted. Fix the reported issue(s) and run `git-med add` again.");
+                std::process::exit(2);
+            }
+
+            if !existing_customs.is_empty() {
+                let names: Vec<String> = existing_customs
+                    .iter()
+                    .map(|(n, is_g)| {
+                        if *is_g {
+                            format!("{n} (global)")
+                        } else {
+                            n.clone()
+                        }
+                    })
+                    .collect();
+                eprintln!("Available custom standards: {}", names.join(", "));
+            }
+            eprint!("Enter custom view name [default: custom]: ");
+            let _ = io::stderr().flush();
+            let mut cname_in = String::new();
+            let _ = io::stdin().read_line(&mut cname_in);
+            let cname = if cname_in.trim().is_empty() {
+                "custom".to_string()
+            } else {
+                cname_in.trim().to_string()
+            };
+
+            if layout.resolve_custom_standard(&cname).is_some() {
+                // Existing custom view (local or global): switch to it and retry `add`!
+                if let Err(e) = layout.write_view_name(&cname) {
+                    eprintln!("failed to switch view to '{cname}': {e}");
+                    std::process::exit(1);
+                }
+                match add_in(repo_root, &paths) {
+                    Ok(summary) => {
+                        println!(
+                            "Switched view to '{}' and staged {} file(s).",
+                            summary.standard, summary.staged_files
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("git-med add failed under custom view '{cname}': {e}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                match scaffold_custom_standard(&layout, &cname) {
+                    Ok(dir) => {
+                        let _ = layout.write_view_name(&cname);
+                        println!(
+                            "Scaffolded custom standard '{}' at {}",
+                            cname,
+                            dir.display()
+                        );
+                        println!(
+                            "Implement is_on_standard, to_SMART, and from_SMART in {}/converter.py, then re-run `git-med add`.",
+                            dir.display()
+                        );
+                        std::process::exit(2);
+                    }
+                    Err(e) => {
+                        eprintln!("failed to scaffold custom standard '{cname}': {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
-    }
-
-    fn get_meta(parent: &NodeRef, filename: &str) -> Option<NodeRef> {
-        parent.borrow().meta.get(filename).cloned()
-    }
-
-    fn expected_object_file(
-        repo_root: &Path,
-        obj_type: ObjectType,
-        digest: &Hash,
-    ) -> PathBuf {
-        let hex = digest.to_hex();
-        repo_root
-            .join(".git-med")
-            .join(obj_type.dir_name())
-            .join(&hex[..2])
-            .join(&hex[2..])
-    }
-
-    fn mark_all_hash_flags_valid(node: &NodeRef) {
-        {
-            let mut guard = node.borrow_mut();
-            guard.valid_self_hash = true;
-            guard.valid_child_hash = true;
+        Err(AddError::Other(msg)) => {
+            eprintln!("git-med add failed: {msg}");
+            std::process::exit(1);
         }
-        let child_nodes: Vec<NodeRef> = match &node.borrow().children {
-            Children::Attributes(map) => map.values().cloned().collect(),
-            Children::Files(map) => map.values().cloned().collect(),
-            Children::None => Vec::new(),
-        };
-        for child in child_nodes {
-            mark_all_hash_flags_valid(&child);
-        }
-        let meta_nodes: Vec<NodeRef> = node.borrow().meta.values().cloned().collect();
-        for meta in meta_nodes {
-            mark_all_hash_flags_valid(&meta);
-        }
-    }
-
-    #[test]
-    fn test_add_requires_git_med_repo() {
-        let repo = AddTempRepo::new("no_repo");
-        let err = add_in(&repo.path).expect_err("add_in should fail outside repo");
-        assert!(
-            err.contains("not a git-med repository"),
-            "unexpected error: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_add_respects_existing_index_lock() {
-        let repo = AddTempRepo::new("lock");
-        init_at(&repo.path);
-
-        let index_path = repo.path.join(".git-med/index");
-        let lock_path = repo.path.join(".git-med/index.lock");
-        fs::write(&index_path, b"sentinel").expect("failed to write sentinel index");
-        fs::write(&lock_path, b"locked").expect("failed to write lock file");
-
-        let err = add_in(&repo.path).expect_err("add_in should fail when index.lock exists");
-        assert!(err.contains("index.lock"), "unexpected error: {}", err);
-        assert!(lock_path.exists(), "existing lock file must not be removed");
-        assert_eq!(
-            fs::read(&index_path).expect("failed to read index"),
-            b"sentinel",
-            "existing index must not be modified on lock contention"
-        );
-    }
-
-    #[test]
-    fn test_add_indexes_smart_tree_metafiles_and_skip_rules() {
-        let repo = AddTempRepo::new("smart_full");
-        init_at(&repo.path);
-
-        assert_eq!(
-            fs::read_to_string(repo.path.join(".git-med/VIEW")).expect("read VIEW"),
-            "SMART\n"
-        );
-
-        smart(&repo.path, &["data"], 1, 1, 1, 2);
-
-        let series_dir = repo
-            .path
-            .join("data/clinic/subject_001/study_001/series_001");
-        fs::write(repo.path.join(".gitignore"), "*.tmp\nignored_dir/\n").expect("write .gitignore");
-        fs::create_dir_all(repo.path.join(".git")).expect("create .git");
-        fs::write(repo.path.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write .git/HEAD");
-        fs::write(repo.path.join("scratch.tmp"), "ignore me").expect("write tmp");
-        fs::create_dir_all(repo.path.join("ignored_dir")).expect("create ignored_dir");
-        fs::write(repo.path.join("ignored_dir/secret.dcm"), "ignore me").expect("write ignored");
-        fs::write(series_dir.join(".view.instance_001.dcm"), "clinic\ndata\n")
-            .expect("write sidecar");
-
-        fs::write(repo.path.join("README.md"), "# Dataset\n").expect("write README");
-        fs::write(repo.path.join("data/meta.json"), r#"{"level":"task"}"#)
-            .expect("write task meta");
-        fs::write(
-            repo.path.join("data/clinic/source.notes.txt"),
-            "clinic notes",
-        )
-        .expect("write source stray");
-        fs::write(
-            repo.path.join("data/clinic/subject_001/meta.subject.json"),
-            r#"{"level":"subject"}"#,
-        )
-        .expect("write subject meta");
-        fs::write(
-            repo.path
-                .join("data/clinic/subject_001/study_001/meta.study.json"),
-            r#"{"level":"study"}"#,
-        )
-        .expect("write study meta");
-        fs::write(series_dir.join("meta.series.json"), r#"{"level":"series"}"#)
-            .expect("write series meta");
-
-        add_in(&repo.path).expect("add_in should succeed");
-        assert!(
-            !repo.path.join(".git-med/index.lock").exists(),
-            "index.lock should be removed after commit-to-index"
-        );
-
-        let tree = Tree::load(&repo.path.join(".git-med/index")).expect("load saved index");
-        assert!(tree.root.borrow().visited);
-        assert!(
-            get_meta(&tree.root, ".gitignore").is_some(),
-            ".gitignore should be indexed"
-        );
-        assert!(
-            get_meta(&tree.root, "README.md").is_some(),
-            "README.md should be indexed"
-        );
-        assert!(
-            get_meta(&tree.root, "scratch.tmp").is_none(),
-            "*.tmp must be skipped"
-        );
-        assert!(
-            get_child(&tree.root, ".git").is_none(),
-            ".git must be skipped"
-        );
-        assert!(
-            get_child(&tree.root, "ignored_dir").is_none(),
-            "ignored_dir must be skipped"
-        );
-
-        let task = get_child(&tree.root, "data").expect("missing task node");
-        assert!(task.borrow().visited);
-        let task_meta = get_meta(&task, "meta.json").expect("missing task meta.json");
-        let expected_task_meta_hash =
-            hash(&repo.path.join("data/meta.json"), None, ObjectType::Meta);
-        assert_eq!(task_meta.borrow().self_hash, Some(expected_task_meta_hash));
-        assert!(
-            expected_object_file(&repo.path, ObjectType::Meta, &expected_task_meta_hash).is_file()
-        );
-
-        let source = get_child(&task, "clinic").expect("missing source node");
-        assert!(
-            get_meta(&source, "source.notes.txt").is_some(),
-            "missing source stray file"
-        );
-
-        let subject = get_child(&source, "subject_001").expect("missing subject node");
-        assert!(
-            get_meta(&subject, "meta.subject.json").is_some(),
-            "missing subject meta"
-        );
-
-        let study = get_child(&subject, "study_001").expect("missing study node");
-        assert!(
-            get_meta(&study, "meta.study.json").is_some(),
-            "missing study meta"
-        );
-
-        let series = get_child(&study, "series_001").expect("missing series node");
-        assert!(
-            get_meta(&series, "meta.series.json").is_some(),
-            "missing series meta"
-        );
-        assert!(
-            get_meta(&series, ".view.instance_001.dcm").is_none(),
-            ".view sidecar must be skipped"
-        );
-
-        let inst1 = get_child(&series, "instance_001.dcm").expect("missing instance_001.dcm");
-        let inst2 = get_child(&series, "instance_002.dcm").expect("missing instance_002.dcm");
-        assert!(inst1.borrow().visited && inst2.borrow().visited);
-
-        let inst1_hash = inst1.borrow().self_hash.expect("missing inst1 hash");
-        let (obj_type, body) = crate::files::utils::read_object_bytes_in(&repo.path, &inst1_hash).unwrap();
-        assert_eq!(obj_type, ObjectType::Lfs);
-        let pointer = crate::files::lfs::LfsPointer::parse(&body).expect("parse lfs pointer");
-        assert!(crate::files::lfs::has_lfs_raw(&repo.path, &pointer.hash));
-        assert!(expected_object_file(&repo.path, ObjectType::Lfs, &inst1_hash).is_file());
-    }
-
-    #[test]
-    fn test_add_incremental_update_and_prune_deleted_files() {
-        let repo = AddTempRepo::new("incremental");
-        init_at(&repo.path);
-        smart(&repo.path, &["data"], 1, 1, 1, 2);
-
-        let series_dir = repo
-            .path
-            .join("data/clinic/subject_001/study_001/series_001");
-        let readme_path = repo.path.join("README.md");
-        let series_meta_path = series_dir.join("meta.json");
-        let inst1_path = series_dir.join("instance_001.dcm");
-        let inst2_path = series_dir.join("instance_002.dcm");
-
-        fs::write(&readme_path, "initial readme\n").expect("write README");
-        fs::write(&series_meta_path, r#"{"v":1}"#).expect("write meta.json");
-
-        add_in(&repo.path).expect("first add_in failed");
-
-        let index_path = repo.path.join(".git-med/index");
-        let initial_tree = Tree::load(&index_path).expect("load initial index");
-        mark_all_hash_flags_valid(&initial_tree.root);
-        initial_tree
-            .save(&index_path)
-            .expect("save marked initial index");
-
-        let old_inst1_hash = get_child(
-            &get_child(
-                &get_child(
-                    &get_child(
-                        &get_child(&get_child(&initial_tree.root, "data").unwrap(), "clinic")
-                            .unwrap(),
-                        "subject_001",
-                    )
-                    .unwrap(),
-                    "study_001",
-                )
-                .unwrap(),
-                "series_001",
-            )
-            .unwrap(),
-            "instance_001.dcm",
-        )
-        .unwrap()
-        .borrow()
-        .self_hash
-        .unwrap();
-
-        let old_kspace_hash = get_child(
-            &get_child(
-                &get_child(
-                    &get_child(
-                        &get_child(&get_child(&initial_tree.root, "data").unwrap(), "k-space")
-                            .unwrap(),
-                        "subject_001",
-                    )
-                    .unwrap(),
-                    "study_001",
-                )
-                .unwrap(),
-                "series_001",
-            )
-            .unwrap(),
-            "instance_001.dcm",
-        )
-        .unwrap()
-        .borrow()
-        .self_hash
-        .unwrap();
-
-        let old_meta_hash = hash(&series_meta_path, None, ObjectType::Meta);
-
-        thread::sleep(Duration::from_millis(20));
-        fs::write(&inst1_path, b"modified dicom payload with different length")
-            .expect("modify instance_001");
-        fs::write(&series_meta_path, r#"{"v":2,"updated":true}"#).expect("modify meta.json");
-        fs::remove_file(&inst2_path).expect("delete instance_002");
-        fs::remove_file(&readme_path).expect("delete README");
-
-        add_in(&repo.path).expect("second add_in failed");
-
-        let updated_tree = Tree::load(&index_path).expect("load updated index");
-        assert!(
-            get_meta(&updated_tree.root, "README.md").is_none(),
-            "deleted README.md must be pruned from root.meta"
-        );
-        assert!(
-            !updated_tree.root.borrow().valid_self_hash,
-            "root valid_self_hash must be invalidated after meta deletion"
-        );
-        assert!(
-            !updated_tree.root.borrow().valid_child_hash,
-            "root valid_child_hash must be invalidated after child updates"
-        );
-
-        let data = get_child(&updated_tree.root, "data").expect("missing data");
-        assert!(!data.borrow().valid_child_hash);
-
-        let kspace = get_child(&data, "k-space").expect("missing k-space");
-        assert!(
-            kspace.borrow().valid_child_hash,
-            "untouched k-space subtree should preserve valid_child_hash"
-        );
-        let kspace_inst1 = get_child(
-            &get_child(
-                &get_child(&get_child(&kspace, "subject_001").unwrap(), "study_001").unwrap(),
-                "series_001",
-            )
-            .unwrap(),
-            "instance_001.dcm",
-        )
-        .unwrap();
-        assert!(kspace_inst1.borrow().visited);
-        assert_eq!(kspace_inst1.borrow().self_hash, Some(old_kspace_hash));
-
-        let clinic = get_child(&data, "clinic").expect("missing clinic");
-        let subject = get_child(&clinic, "subject_001").expect("missing subject");
-        let study = get_child(&subject, "study_001").expect("missing study");
-        let series = get_child(&study, "series_001").expect("missing series");
-        assert!(!clinic.borrow().valid_child_hash);
-        assert!(!subject.borrow().valid_child_hash);
-        assert!(!study.borrow().valid_child_hash);
-        assert!(!series.borrow().valid_child_hash);
-        assert!(!series.borrow().valid_self_hash);
-
-        assert!(
-            get_child(&series, "instance_002.dcm").is_none(),
-            "deleted instance_002.dcm must be pruned"
-        );
-
-        let new_inst1 =
-            get_child(&series, "instance_001.dcm").expect("missing modified instance_001");
-        assert!(new_inst1.borrow().visited);
-        let new_inst1_hash = new_inst1.borrow().self_hash.unwrap();
-        assert_ne!(old_inst1_hash, new_inst1_hash);
-        let (obj_type, body) = crate::files::utils::read_object_bytes_in(&repo.path, &new_inst1_hash).unwrap();
-        assert_eq!(obj_type, ObjectType::Lfs);
-        let pointer = crate::files::lfs::LfsPointer::parse(&body).expect("parse lfs pointer");
-        assert!(crate::files::lfs::has_lfs_raw(&repo.path, &pointer.hash));
-
-        let new_meta = get_meta(&series, "meta.json").expect("missing modified meta.json");
-        let expected_new_meta_hash = hash(&series_meta_path, None, ObjectType::Meta);
-        assert!(new_meta.borrow().visited);
-        assert_ne!(old_meta_hash, expected_new_meta_hash);
-        assert_eq!(new_meta.borrow().self_hash, Some(expected_new_meta_hash));
-    }
-
-    #[test]
-    fn test_add_indexes_lfs_tracked_file() {
-        let repo = AddTempRepo::new("lfs_track");
-        init_at(&repo.path);
-
-        // Configure LFS tracking for *.dcm
-        fs::write(repo.path.join(".git-med/lfs_track"), "*.dcm\n").unwrap();
-
-        smart(&repo.path, &["data"], 1, 1, 1, 2);
-        add_in(&repo.path).expect("git-med add should succeed");
-
-        let index_path = repo.path.join(".git-med/index");
-        let tree = Tree::load(&index_path).expect("load index tree");
-
-        // Inspect an instance node
-        let root = &tree.root;
-        let data = get_child(root, "data").expect("missing data");
-        let clinic = get_child(&data, "clinic").expect("missing clinic");
-        let subject = get_child(&clinic, "subject_001").expect("missing subject");
-        let study = get_child(&subject, "study_001").expect("missing study");
-        let series = get_child(&study, "series_001").expect("missing series");
-        let inst1 = get_child(&series, "instance_001.dcm").expect("missing instance_001.dcm");
-
-        let inst1_guard = inst1.borrow();
-        let pointer_hash = inst1_guard.self_hash.expect("must have self_hash");
-
-        // Object in .git-med/objects/ must be ObjectType::Lfs
-        let (obj_type, body) = crate::files::utils::read_object_bytes_in(&repo.path, &pointer_hash).unwrap();
-        assert_eq!(obj_type, ObjectType::Lfs);
-
-        // Parse LFS pointer
-        let pointer = crate::files::lfs::LfsPointer::parse(&body).expect("must parse as LfsPointer");
-        assert_eq!(pointer.origin, "self");
-        assert_eq!(pointer.parent, "self");
-        assert_eq!(pointer.local_path, "self");
-        assert!(pointer.remote_path.contains("/lfs/"));
-
-        // Raw file must be staged in .git-med/lfs/objects/
-        assert!(crate::files::lfs::has_lfs_raw(&repo.path, &pointer.hash));
     }
 }

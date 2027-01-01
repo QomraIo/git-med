@@ -1,65 +1,53 @@
 use std::path::Path;
-use crate::core::push::get_current_branch_in;
-use crate::remote::{GitHttpClient, PullResult};
 
-/// Pull `branch_opt` from `remote_opt` into `repo_root`:
-/// 1. Fetches remote packfile.
-/// 2. Fast-forwards the branch ref.
-/// 3. Updates HEAD.
-/// 4. Materializes working tree via view.write.
+use crate::core::remote::get_remote_in;
+use crate::remote::{GitHttpClient, PullResult};
+use crate::storage::commit::resolve_head;
+use crate::storage::RepoLayout;
+
 pub fn pull_in(
     repo_root: &Path,
-    remote_opt: Option<&str>,
-    branch_opt: Option<&str>,
+    remote_name: &str,
+    branch_override: Option<&str>,
 ) -> Result<PullResult, String> {
-    let git_med = repo_root.join(".git-med");
-    if !git_med.is_dir() {
-        return Err(format!("not a git-med repository: {}", repo_root.display()));
-    }
-
-    let remote_name = remote_opt.unwrap_or("origin");
-    let remote_entry = crate::core::remote::get_remote_in(repo_root, remote_name)?
-        .ok_or_else(|| format!("fatal: remote '{}' not found in config", remote_name))?;
-
-    let branch = match branch_opt {
-        Some(b) => b.trim().to_string(),
-        None => get_current_branch_in(repo_root)?,
+    let layout = RepoLayout::worktree(repo_root);
+    let remote = get_remote_in(repo_root, remote_name)?
+        .ok_or_else(|| format!("remote '{remote_name}' not found"))?;
+    let branch = match branch_override {
+        Some(b) => b.to_string(),
+        None => {
+            let (symref, _) = resolve_head(&layout).map_err(|e| e.to_string())?;
+            symref
+                .as_deref()
+                .map(|s| s.strip_prefix("refs/heads/").unwrap_or(s).to_string())
+                .unwrap_or_else(|| "main".to_string())
+        }
     };
 
-    if branch.is_empty() {
-        return Err("branch name cannot be empty".to_string());
-    }
+    #[cfg(feature = "cli")]
+    let client = GitHttpClient::for_url(&remote.url);
+    #[cfg(not(feature = "cli"))]
+    let client = GitHttpClient::new(None);
 
-    let client = GitHttpClient::new();
-    crate::core::block_on(client.pull_branch(&remote_entry.url, repo_root, remote_name, &branch))
-        .map_err(|e| format!("pull failed: {}", e))
+    crate::core::block_on(client.pull_branch(&remote.url, &layout, remote_name, &branch))
+        .map_err(|e| e.to_string())
 }
 
-/// CLI handler for `git-med pull [remote] [branch]`.
-pub fn pull(args: &[String]) {
-    let remote_opt = args.get(2).map(|s| s.as_str());
-    let branch_opt = args.get(3).map(|s| s.as_str());
-
-    match pull_in(Path::new("."), remote_opt, branch_opt) {
-        Ok(res) => {
-            if res.already_up_to_date {
-                println!("Already up to date.");
-            } else {
-                let old_str = res
-                    .old_hash
-                    .map(|h| {
-                        let hex = h.to_hex();
-                        hex[..7.min(hex.len())].to_string()
-                    })
-                    .unwrap_or_else(|| "[new branch]".to_string());
-                let new_hex = res.new_hash.to_hex();
-                let new_str = &new_hex[..7.min(new_hex.len())];
-                println!("Updating {}..{}", old_str, new_str);
-                println!("Fast-forward (unpacked {} objects)", res.objects_unpacked);
-            }
-        }
-        Err(err) => {
-            eprintln!("git-med pull failed: {}", err);
+#[cfg(feature = "cli")]
+pub fn pull_cli(args: &[String]) {
+    let remote = args.get(2).map(String::as_str).unwrap_or("origin");
+    let branch = args.get(3).map(String::as_str);
+    match pull_in(Path::new("."), remote, branch) {
+        Ok(res) if res.already_up_to_date => println!("Already up to date on '{}'.", res.branch),
+        Ok(res) => println!(
+            "Pulled '{}' from '{}' ({} object(s), HEAD now {}).",
+            res.branch,
+            remote,
+            res.objects_unpacked,
+            res.new_hash.to_hex()
+        ),
+        Err(e) => {
+            eprintln!("git-med pull failed: {e}");
             std::process::exit(1);
         }
     }

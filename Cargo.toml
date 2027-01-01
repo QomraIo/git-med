@@ -1,6 +1,6 @@
 [package]
 name = "git-med"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 
 [lib]
@@ -10,15 +10,34 @@ path = "src/lib.rs"
 [[bin]]
 name = "git-med"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli", "remote"]
+remote = ["dep:reqwest", "dep:tokio", "dep:futures-util"]
+cli = ["remote", "dep:rpassword"]
 
 [dependencies]
 blake3 = { version = "1.8.7", features = ["mmap", "rayon"] }
 sha2 = "0.10"
 flate2 = "1.1.11"
 rayon = "1.12.0"
-regex = "1.13.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-rpassword = "7"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+dicom-core = "0.10.1"
+dicom-dictionary-std = "0.10.1"
+dicom-encoding = "0.10.1"
+dicom-object = "0.10.1"
+dicom-transfer-syntax-registry = { version = "0.10.1", default-features = false, features = ["native", "deflate", "rayon", "jpegxl"] }
+dicom-pixeldata = { version = "0.10.1", default-features = false, features = ["native", "deflate", "rayon", "jpegxl"] }
+dicom-toolkit-jpeg2000 = "0.5.0"
+
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util"], optional = true }
+futures-util = { version = "0.3", optional = true }
+rpassword = { version = "7", optional = true }
+
+[dev-dependencies]
+openjph-core = "0.1"

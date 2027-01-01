@@ -1,44 +1,74 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
 
-pub fn init(args: &Vec<String>) {
-    if args.len() <= 2 {
-        panic!("Please provide a name");
+use crate::smart::schema::SmartManifest;
+use crate::storage::RepoLayout;
+use crate::views::traits::StandardId;
+
+/// Initialize a fresh SMART v0.1.0-rc `.git-med` repository at `repo_path`.
+pub fn init_at(repo_path: &Path, view: Option<&str>) -> Result<RepoLayout, String> {
+    let view_raw = view.unwrap_or("SMART").trim();
+    let std_id = StandardId::parse(view_raw)?;
+    let canonical_view = std_id.display_name();
+
+    fs::create_dir_all(repo_path).map_err(|e| format!("failed to create directory: {e}"))?;
+    let layout = RepoLayout::worktree(repo_path);
+    if layout.exists() {
+        return Err(format!(".git-med already exists in '{}'", repo_path.display()));
     }
-    if Path::new(".git-med").exists() {
-        panic!(".git-med already exists");
+
+    layout
+        .scaffold(&canonical_view, "main")
+        .map_err(|e| format!("failed to scaffold repository: {e}"))?;
+
+    // Write root `smart.json` when initializing in SMART view
+    if canonical_view == "SMART" {
+        let manifest_path = repo_path.join("smart.json");
+        if !manifest_path.exists() {
+            let bytes = SmartManifest::default()
+                .to_pretty_json()
+                .map_err(|e| e.to_string())?;
+            fs::write(&manifest_path, bytes).map_err(|e| e.to_string())?;
+        }
     }
-    init_at(Path::new(&args[2]));
+
+    Ok(layout)
 }
 
-/// Initialize a `.git-med` repository directory under `repo_path`.
-pub(crate) fn init_at(repo_path: &Path) {
-    let git_med_path = repo_path.join(".git-med");
-
-    if git_med_path.exists() {
-        panic!(".git-med already exists");
+#[cfg(feature = "cli")]
+pub fn init_cli(args: &[String]) {
+    let mut target: Option<String> = None;
+    let mut view: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--view" if i + 1 < args.len() => {
+                view = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--view=") => {
+                view = Some(s.strip_prefix("--view=").unwrap().to_string());
+                i += 1;
+            }
+            s if !s.starts_with('-') && target.is_none() => {
+                target = Some(s.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("git-med init failed: unknown argument '{other}'");
+                std::process::exit(1);
+            }
+        }
     }
-
-    let dirs = [
-        git_med_path.join("refs/heads"),
-        git_med_path.join("refs/remotes/origin"),
-        git_med_path.join("refs/tags"),
-        git_med_path.join("objects"),
-    ];
-
-    for dir in &dirs {
-        fs::create_dir_all(dir).expect("Failed to create directory");
+    let dir = target.unwrap_or_else(|| ".".to_string());
+    match init_at(Path::new(&dir), view.as_deref()) {
+        Ok(layout) => println!(
+            "Initialized empty git-med repository in {}",
+            layout.git_med_dir.display()
+        ),
+        Err(e) => {
+            eprintln!("git-med init failed: {e}");
+            std::process::exit(1);
+        }
     }
-
-    File::create(git_med_path.join("index")).expect("Failed to create index file");
-    fs::write(git_med_path.join("HEAD"), "ref: refs/heads/main\n")
-        .expect("Failed to create HEAD file");
-    fs::write(git_med_path.join("VIEW"), "SMART\n").expect("Failed to create VIEW file");
-    fs::write(
-        git_med_path.join("lfs_track"),
-        crate::files::lfs::DEFAULT_LFS_PATTERNS,
-    )
-    .expect("Failed to create lfs_track file");
-    File::create(git_med_path.join("refs/heads/main"))
-        .expect("Failed to create refs/heads/main file");
 }
