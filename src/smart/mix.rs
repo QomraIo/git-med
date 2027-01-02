@@ -569,6 +569,95 @@ fn merge_source_into_tree(
             continue;
         }
 
+        // Automatically combine root `README.md` across mixed datasets so mixing real cohorts
+        // never aborts on differing documentation while still keeping genuine scan conflicts strict.
+        if entry.path == "README.md"
+            && let Some(existing) = merged_tree.get_path("README.md").cloned()
+        {
+            let existing_oh = existing.object_hash.unwrap_or(ObjectHash::ZERO);
+            if existing_oh != entry.object_hash {
+                let (_, existing_bytes) = read_object(target_layout, &existing_oh)
+                    .map_err(|e| MixError::Io(format!("failed reading existing README.md: {e}")))?;
+                let (_, incoming_bytes) = read_object(target_layout, &entry.object_hash)
+                    .map_err(|e| MixError::Io(format!("failed reading incoming README.md: {e}")))?;
+                let existing_txt = String::from_utf8_lossy(&existing_bytes);
+                let incoming_txt = String::from_utf8_lossy(&incoming_bytes);
+                let marker = format!("<!-- source: {prov} -->");
+                let merged_bytes = if existing_txt.contains(&marker)
+                    || existing_txt.trim() == incoming_txt.trim()
+                {
+                    existing_bytes
+                } else {
+                    format!(
+                        "{}\n\n---\n\n{marker}\n\n{}\n",
+                        existing_txt.trim_end(),
+                        incoming_txt.trim()
+                    )
+                    .into_bytes()
+                };
+                let merged_oh = write_object(target_layout, ObjectType::Meta, &merged_bytes)
+                    .map_err(|e| MixError::Io(format!("failed writing merged README.md: {e}")))?;
+                let leaf = TreeNode::new_leaf(
+                    "README.md",
+                    EntryKind::Meta,
+                    merged_oh,
+                    None,
+                    Some(merged_bytes.len() as u64),
+                    true,
+                );
+                merged_tree
+                    .insert_path("README.md", leaf)
+                    .map_err(MixError::Other)?;
+            }
+            continue;
+        }
+
+        // Deep-merge root `_meta.json` across mixed datasets (unioning array fields like
+        // `modality`/`anatomy` and preserving existing scalars) without aborting on doc metadata.
+        if entry.path == "_meta.json"
+            && let Some(existing) = merged_tree.get_path("_meta.json").cloned()
+        {
+            let existing_oh = existing.object_hash.unwrap_or(ObjectHash::ZERO);
+            if existing_oh != entry.object_hash {
+                let (_, existing_bytes) =
+                    read_object(target_layout, &existing_oh).map_err(|e| {
+                        MixError::Io(format!("failed reading existing _meta.json: {e}"))
+                    })?;
+                let (_, incoming_bytes) =
+                    read_object(target_layout, &entry.object_hash).map_err(|e| {
+                        MixError::Io(format!("failed reading incoming _meta.json: {e}"))
+                    })?;
+                if let (Ok(Value::Object(mut base_obj)), Ok(Value::Object(inc_obj))) = (
+                    serde_json::from_slice::<Value>(&existing_bytes),
+                    serde_json::from_slice::<Value>(&incoming_bytes),
+                ) {
+                    merge_json_objects(&mut base_obj, inc_obj);
+                    let merged_bytes = serde_json::to_vec_pretty(&Value::Object(base_obj))
+                        .map_err(|e| {
+                            MixError::Other(format!("failed serializing merged _meta.json: {e}"))
+                        })?;
+                    let merged_oh = write_object(target_layout, ObjectType::Meta, &merged_bytes)
+                        .map_err(|e| {
+                            MixError::Io(format!("failed writing merged _meta.json: {e}"))
+                        })?;
+                    let leaf = TreeNode::new_leaf(
+                        "_meta.json",
+                        EntryKind::Meta,
+                        merged_oh,
+                        None,
+                        Some(merged_bytes.len() as u64),
+                        true,
+                    );
+                    merged_tree
+                        .insert_path("_meta.json", leaf)
+                        .map_err(MixError::Other)?;
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+
         // 3-way conflict check BEFORE rewriting `ptr.origin` so unmodified shared LFS files never trigger spurious conflicts!
         if let Some(existing) = merged_tree.get_path(&entry.path).cloned() {
             let existing_oh = existing.object_hash.unwrap_or(ObjectHash::ZERO);
@@ -1111,4 +1200,25 @@ pub fn commit_resolutions(
     let post = inspect_resolutions(layout, &new_commit).map_err(|e| e.to_string())?;
     let all_resolved = post.harmonization_status != "pending_resolution";
     Ok((new_commit, written_files, all_resolved))
+}
+
+fn merge_json_objects(base: &mut Map<String, Value>, incoming: Map<String, Value>) {
+    for (k, v) in incoming {
+        match (base.get_mut(&k), v) {
+            (Some(Value::Array(base_arr)), Value::Array(inc_arr)) => {
+                for item in inc_arr {
+                    if !base_arr.contains(&item) {
+                        base_arr.push(item);
+                    }
+                }
+            }
+            (Some(Value::Object(base_map)), Value::Object(inc_map)) => {
+                merge_json_objects(base_map, inc_map);
+            }
+            (None, other) => {
+                base.insert(k, other);
+            }
+            _ => {}
+        }
+    }
 }

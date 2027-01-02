@@ -212,3 +212,100 @@ fn three_cohort_heterogeneous_smart_mix_and_goal_driven_harmonization() {
     let after = inspect_resolutions(&target_layout, &harm_commit).unwrap();
     assert_eq!(after.harmonization_status, "harmonized");
 }
+
+#[test]
+fn mix_auto_merges_root_readme_and_meta_under_abort_strategy() {
+    let dir_a = TestTempDir::new("mix_readme_a");
+    let dir_b = TestTempDir::new("mix_readme_b");
+    let target = TestTempDir::new("mix_readme_target");
+    let vol = make_synthetic_nifti(
+        NiftiVersion::Nifti1,
+        [4, 4, 4],
+        oblique_ras_affine(),
+        1.0,
+        0.0,
+    );
+
+    let mut commits = Vec::new();
+    for (dir, title, modality, sub) in [
+        (
+            &dir_a,
+            "Glioma Cohort A",
+            "MRI",
+            "11111111-1111-4111-8111-111111111111",
+        ),
+        (
+            &dir_b,
+            "Metastasis Cohort B",
+            "CT",
+            "22222222-2222-4222-8222-222222222222",
+        ),
+    ] {
+        init_repo_in(&dir.path, "SMART").unwrap();
+        fs::write(dir.join("smart.json"), r#"{"smart_version":"0.1.0-rc"}"#).unwrap();
+        fs::write(
+            dir.join("README.md"),
+            format!("# {title}\n\nDetails for {title}.\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("_meta.json"),
+            serde_json::json!({ "title": title, "modality": [modality], "anatomy": ["Brain"] })
+                .to_string(),
+        )
+        .unwrap();
+        let scan_path = dir.join(format!("data/raw/{sub}/study_01/series_01/scan.nii.gz"));
+        fs::create_dir_all(scan_path.parent().unwrap()).unwrap();
+        vol.write_nii_gz(&scan_path, Some(NiftiVersion::Nifti1))
+            .unwrap();
+        add_in(&dir.path, &[]).unwrap();
+        commits.push(commit_in(&dir.path, &format!("init {title}"), Some("alice")).unwrap());
+    }
+
+    init_repo_in(&target.path, "SMART").unwrap();
+    let layout_a = RepoLayout::discover(&dir_a.path).unwrap();
+    let layout_b = RepoLayout::discover(&dir_b.path).unwrap();
+    let target_layout = RepoLayout::discover(&target.path).unwrap();
+
+    let res = mix_commits(
+        &[
+            MixSource {
+                repo_spec: "org/cohort-a".to_string(),
+                branch: "main".to_string(),
+                commit_hash: commits[0],
+                layout: layout_a,
+            },
+            MixSource {
+                repo_spec: "org/cohort-b".to_string(),
+                branch: "main".to_string(),
+                commit_hash: commits[1],
+                layout: layout_b,
+            },
+        ],
+        "org/mixed",
+        &target_layout,
+        None,
+        ConflictStrategy::Abort,
+        "tester",
+        None,
+    )
+    .expect("mixing distinct README.md and root _meta.json should auto-merge cleanly");
+
+    let mixed_tree = load_tree_from_commit(&target_layout, &res.commit_hash).unwrap();
+    let readme_oh = mixed_tree
+        .get_path("README.md")
+        .unwrap()
+        .object_hash
+        .unwrap();
+    let (_, readme_bytes) =
+        git_med::storage::object::read_object(&target_layout, &readme_oh).unwrap();
+    let readme = String::from_utf8(readme_bytes).unwrap();
+    assert!(readme.contains("Glioma Cohort A"));
+    assert!(readme.contains("Metastasis Cohort B"));
+
+    let meta = read_json_from_tree(&target_layout, &mixed_tree, "_meta.json")
+        .unwrap()
+        .unwrap();
+    let mods = meta["modality"].as_array().unwrap();
+    assert_eq!(mods.len(), 2);
+}
