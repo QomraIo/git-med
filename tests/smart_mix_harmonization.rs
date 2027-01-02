@@ -292,11 +292,17 @@ fn mix_auto_merges_root_readme_and_meta_under_abort_strategy() {
     .expect("mixing distinct README.md and root _meta.json should auto-merge cleanly");
 
     let mixed_tree = load_tree_from_commit(&target_layout, &res.commit_hash).unwrap();
-    let readme_oh = mixed_tree
-        .get_path("README.md")
-        .unwrap()
-        .object_hash
-        .unwrap();
+    let readme_entries: Vec<_> = mixed_tree
+        .flatten()
+        .into_iter()
+        .filter(|e| e.path == "README.md")
+        .collect();
+    assert_eq!(
+        readme_entries.len(),
+        1,
+        "merged tree must have exactly one README.md entry (no Blob+Meta duplicate)"
+    );
+    let readme_oh = readme_entries[0].object_hash;
     let (_, readme_bytes) =
         git_med::storage::object::read_object(&target_layout, &readme_oh).unwrap();
     let readme = String::from_utf8(readme_bytes).unwrap();

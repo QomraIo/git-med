@@ -595,11 +595,16 @@ fn merge_source_into_tree(
                     )
                     .into_bytes()
                 };
-                let merged_oh = write_object(target_layout, ObjectType::Meta, &merged_bytes)
+                let obj_type = if existing.kind == EntryKind::Meta {
+                    ObjectType::Meta
+                } else {
+                    ObjectType::Blob
+                };
+                let merged_oh = write_object(target_layout, obj_type, &merged_bytes)
                     .map_err(|e| MixError::Io(format!("failed writing merged README.md: {e}")))?;
                 let leaf = TreeNode::new_leaf(
                     "README.md",
-                    EntryKind::Meta,
+                    existing.kind,
                     merged_oh,
                     None,
                     Some(merged_bytes.len() as u64),
